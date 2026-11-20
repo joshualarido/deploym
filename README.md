@@ -56,7 +56,7 @@ cd my-app
 scarlet init
 ```
 
-It asks which server to use (and prepares it if needed). Then it asks for the app name, port, health check, staging/production domains and optional `.env` files. It saves the config on the server, writes `.github/workflows/scarlet.yml`, and offers to commit and push it, which starts the first build. Re-running `init` updates the existing app.
+It asks which server to use (and prepares it if needed). Then it asks for the app name, port, health check, staging/production domains and optional env files. If the repo has `staging.env` / `production.env` (or `.env.staging` / `.env.production`), it offers to upload those; a plain `.env` is never picked up automatically. It saves the config on the server, writes `.github/workflows/scarlet.yml`, and offers to commit and push it, which starts the first build. Re-running `init` updates the existing app.
 
 **A teammate joining** runs, once per server:
 

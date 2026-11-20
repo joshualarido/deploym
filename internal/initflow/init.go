@@ -576,24 +576,54 @@ func askEnvironments(name string, caddy bool, prev map[string]config.Environment
 	return envs, nil
 }
 
+// envFileCandidates are the files, relative to the repo root, that scarlet
+// offers for env. A bare .env is deliberately left out: it's usually local
+// dev config and shouldn't end up on a server, least of all production.
+func envFileCandidates(env string) []string {
+	return []string{env + ".env", ".env." + env}
+}
+
+// detectEnvFile returns the first candidate for env that exists in root.
+func detectEnvFile(root, env string) string {
+	for _, c := range envFileCandidates(env) {
+		if fi, err := os.Stat(filepath.Join(root, c)); err == nil && fi.Mode().IsRegular() {
+			return c
+		}
+	}
+	return ""
+}
+
+// gitTracked reports whether file is committed to (or staged in) the repo.
+func gitTracked(root, file string) bool {
+	return exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", file).Run() == nil
+}
+
 func askEnvFiles(ctx context.Context, app *config.App, root string) error {
 	for _, env := range app.EnvNames() {
+		dest := vps.EnvFilePath(app.Name, env)
 		var path string
-		placeholder := ""
-		for _, c := range []string{".env." + env, ".env"} {
-			if _, err := os.Stat(filepath.Join(root, c)); err == nil {
-				placeholder = c
-				break
+		if found := detectEnvFile(root, env); found != "" {
+			if gitTracked(root, found) {
+				warn("%s is committed to git. It probably holds secrets: remove it with `git rm --cached %s` and add it to .gitignore.", found, found)
+			}
+			use := true
+			if err := huh.NewConfirm().Title(fmt.Sprintf("Found %s. Upload it for %s?", found, env)).
+				Description("Stored on the server at " + dest + ", replacing what's there. Change later with `scarlet env push`.").
+				Affirmative("Upload").Negative("Pick another file").
+				Value(&use).Run(); err != nil {
+				return err
+			}
+			if use {
+				path = found
 			}
 		}
-		in := huh.NewInput().Title("Env file to upload for " + env + " (optional)").
-			Description("Stored on the server at " + vps.EnvFilePath(app.Name, env) + ", never in git. Change later with `scarlet env push`.").
-			Value(&path)
-		if placeholder != "" {
-			in = in.Placeholder(placeholder)
-		}
-		if err := in.Run(); err != nil {
-			return err
+		if path == "" {
+			if err := huh.NewInput().Title("Env file to upload for " + env + " (optional)").
+				Description("Stored on the server at " + dest + ", never in git. Leave empty to skip. Change later with `scarlet env push`.").
+				Placeholder(envFileCandidates(env)[0]).
+				Value(&path).Run(); err != nil {
+				return err
+			}
 		}
 		if path = strings.TrimSpace(path); path == "" {
 			continue
