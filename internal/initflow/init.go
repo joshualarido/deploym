@@ -849,6 +849,9 @@ func commitAndPush(root string, files []string, branch string) error {
 		ok("Committed")
 	}
 	if _, err := git(root, "push", "-u", "origin", "HEAD"); err != nil {
+		if strings.Contains(err.Error(), "workflow") && strings.Contains(err.Error(), "scope") {
+			return fmt.Errorf("%w\n\nGitHub needs the workflow scope to push %s. Run `gh auth refresh -h github.com -s workflow`, then `git push`", err, gh.Workflow)
+		}
 		return err
 	}
 	ok("Pushed %s", current)

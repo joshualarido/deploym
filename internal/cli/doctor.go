@@ -84,6 +84,12 @@ func (d *doctor) local() {
 		d.fail("gh is not logged in", "gh auth login")
 	} else {
 		d.ok("gh", ", logged in as "+login+" (deploys are credited to this user)")
+		if a, err := gh.Auth(); err == nil && !a.CanPushWorkflows() {
+			d.fail("gh's token can't push workflow files",
+				"git pushes over HTTPS with gh's token, and GitHub rejects changes to .github/workflows\n"+
+					"without the workflow scope, so `scarlet init` couldn't push its workflow. Fix:\n"+
+					"  gh auth refresh -h github.com -s workflow")
+		}
 	}
 
 	if _, err := exec.LookPath("ssh"); err != nil {
@@ -96,11 +102,11 @@ func (d *doctor) local() {
 	}
 
 	if _, err := exec.LookPath("docker"); err != nil {
-		d.note("Docker not installed", ", optional: lets `scarlet init` test a build locally before pushing")
+		d.note("Docker not installed", ", optional: needed for `scarlet check`, which builds and runs your image like a deploy")
 	} else if exec.Command("docker", "info").Run() != nil {
-		d.note("Docker installed but not running", ", optional: start it to let `scarlet init` test builds locally")
+		d.note("Docker installed but not running", ", optional: start it to use `scarlet check`")
 	} else {
-		d.ok("Docker", ", `scarlet init` can test builds locally")
+		d.ok("Docker", ", `scarlet check` can build and run images locally")
 	}
 }
 

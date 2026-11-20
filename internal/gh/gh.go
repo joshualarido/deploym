@@ -273,3 +273,57 @@ func DownloadAsset(repo, tag, asset, path string) error {
 	_, err := run("release", "download", tag, "-R", repo, "-p", asset, "-O", path, "--clobber")
 	return err
 }
+
+// AuthInfo is what `gh auth status` says about the github.com login.
+type AuthInfo struct {
+	Protocol string   // git operations protocol: https or ssh
+	Scopes   []string // OAuth token scopes; empty when gh doesn't list them
+}
+
+// Auth reads `gh auth status` for github.com.
+func Auth() (AuthInfo, error) {
+	out, err := exec.Command("gh", "auth", "status", "--hostname", "github.com").CombinedOutput()
+	if err != nil {
+		return AuthInfo{}, err
+	}
+	return parseAuthStatus(string(out)), nil
+}
+
+func parseAuthStatus(s string) AuthInfo {
+	var a AuthInfo
+	active := true // only read the active account's lines
+	for _, line := range strings.Split(s, "\n") {
+		l := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-✓X!"))
+		switch {
+		case strings.HasPrefix(l, "Logged in to"):
+			active = true
+		case strings.HasPrefix(l, "Active account:"):
+			active = strings.TrimSpace(strings.TrimPrefix(l, "Active account:")) == "true"
+		case !active:
+		case strings.HasPrefix(l, "Git operations protocol:"):
+			a.Protocol = strings.TrimSpace(strings.TrimPrefix(l, "Git operations protocol:"))
+		case strings.HasPrefix(l, "Token scopes:"):
+			for _, sc := range strings.Split(strings.TrimPrefix(l, "Token scopes:"), ",") {
+				if sc = strings.Trim(strings.TrimSpace(sc), "'\""); sc != "" && sc != "none" {
+					a.Scopes = append(a.Scopes, sc)
+				}
+			}
+		}
+	}
+	return a
+}
+
+// CanPushWorkflows reports whether pushes over gh's HTTPS credentials may
+// change files under .github/workflows (GitHub requires the workflow scope).
+// SSH pushes and tokens without listed scopes (fine-grained) are assumed fine.
+func (a AuthInfo) CanPushWorkflows() bool {
+	if a.Protocol != "https" || len(a.Scopes) == 0 {
+		return true
+	}
+	for _, s := range a.Scopes {
+		if s == "workflow" {
+			return true
+		}
+	}
+	return false
+}
