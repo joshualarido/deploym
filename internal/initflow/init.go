@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 
+	"scarlet/internal/check"
 	"scarlet/internal/config"
 	gen "scarlet/internal/dockerfile"
 	"scarlet/internal/gh"
@@ -576,23 +577,6 @@ func askEnvironments(name string, caddy bool, prev map[string]config.Environment
 	return envs, nil
 }
 
-// envFileCandidates are the files, relative to the repo root, that scarlet
-// offers for env. A bare .env is deliberately left out: it's usually local
-// dev config and shouldn't end up on a server, least of all production.
-func envFileCandidates(env string) []string {
-	return []string{env + ".env", ".env." + env}
-}
-
-// detectEnvFile returns the first candidate for env that exists in root.
-func detectEnvFile(root, env string) string {
-	for _, c := range envFileCandidates(env) {
-		if fi, err := os.Stat(filepath.Join(root, c)); err == nil && fi.Mode().IsRegular() {
-			return c
-		}
-	}
-	return ""
-}
-
 // gitTracked reports whether file is committed to (or staged in) the repo.
 func gitTracked(root, file string) bool {
 	return exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", file).Run() == nil
@@ -602,7 +586,7 @@ func askEnvFiles(ctx context.Context, app *config.App, root string) error {
 	for _, env := range app.EnvNames() {
 		dest := vps.EnvFilePath(app.Name, env)
 		var path string
-		if found := detectEnvFile(root, env); found != "" {
+		if found := check.DetectEnvFile(root, env); found != "" {
 			if gitTracked(root, found) {
 				warn("%s is committed to git. It probably holds secrets: remove it with `git rm --cached %s` and add it to .gitignore.", found, found)
 			}
@@ -620,7 +604,7 @@ func askEnvFiles(ctx context.Context, app *config.App, root string) error {
 		if path == "" {
 			if err := huh.NewInput().Title("Env file to upload for " + env + " (optional)").
 				Description("Stored on the server at " + dest + ", never in git. Leave empty to skip. Change later with `scarlet env push`.").
-				Placeholder(envFileCandidates(env)[0]).
+				Placeholder(check.EnvFileCandidates(env)[0]).
 				Value(&path).Run(); err != nil {
 				return err
 			}

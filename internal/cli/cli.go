@@ -44,6 +44,7 @@ and lets you point staging or production at any commit, on any of your servers.
 
   scarlet               dashboard: servers → apps → commit history (works anywhere)
   scarlet init          set up a project (run inside its repo)
+  scarlet check         build and run the image like a deploy, report what would break
   scarlet server add    add a server you (or a teammate) already set up
   scarlet doctor        check this machine and your servers, with fixes
 
@@ -71,7 +72,7 @@ Inside a repo set up with scarlet, the name can be left out.`,
 			RunE:  func(*cobra.Command, []string) error { return initflow.Run() },
 		},
 		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(),
-		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(), doctorCmd(),
+		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(), doctorCmd(), checkCmd(),
 	)
 	update.Cleanup()
 
