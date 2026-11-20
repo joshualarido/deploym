@@ -1,6 +1,8 @@
 package initflow
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"scarlet/internal/vps"
@@ -26,5 +28,31 @@ func TestNeedsSetup(t *testing.T) {
 		if got := needsSetup(c.facts); got != c.want {
 			t.Errorf("%s: needsSetup = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestUncommitted(t *testing.T) {
+	root := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"}} {
+		if _, err := git(root, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	df := filepath.Join(root, "Dockerfile")
+	if uncommitted(root, "Dockerfile") {
+		t.Fatal("missing file isn't 'uncommitted'")
+	}
+	os.WriteFile(df, []byte("FROM scratch\n"), 0o644)
+	if !uncommitted(root, "Dockerfile") {
+		t.Fatal("untracked Dockerfile should need committing (this is what broke the first build)")
+	}
+	git(root, "add", "Dockerfile")
+	git(root, "commit", "-qm", "x")
+	if uncommitted(root, "Dockerfile") {
+		t.Fatal("committed Dockerfile should be fine")
+	}
+	os.WriteFile(df, []byte("FROM alpine\n"), 0o644)
+	if !uncommitted(root, "Dockerfile") {
+		t.Fatal("modified Dockerfile should need committing")
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"scarlet/internal/config"
+	gen "scarlet/internal/dockerfile"
 	"scarlet/internal/gh"
 	"scarlet/internal/vps"
 )
@@ -33,6 +34,7 @@ var (
 	warnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
 	dimStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	headStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("204"))
+	boxStyle  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("8")).Padding(0, 1)
 )
 
 func ok(format string, a ...any)   { fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf(format, a...)) }
@@ -56,10 +58,29 @@ func Run() error {
 	ok("GitHub repo %s", repo.NameWithOwner)
 
 	dockerfile := "Dockerfile"
-	if _, err := os.Stat(filepath.Join(root, dockerfile)); err != nil {
-		return errors.New("no Dockerfile at the repo root. scarlet builds a Docker image per commit, so add one and re-run `scarlet init`")
+	var plan *gen.Plan // set when scarlet generated the Dockerfile
+	if gen.Missing(root) {
+		if plan, err = generateDockerfile(root); err != nil {
+			return err
+		}
+	} else {
+		ok("Found %s", dockerfile)
 	}
-	ok("Found %s", dockerfile)
+	// GitHub builds what's committed, so uncommitted build files go in the commit too.
+	var buildFiles []string
+	for _, f := range []string{"Dockerfile", ".dockerignore"} {
+		if uncommitted(root, f) {
+			buildFiles = append(buildFiles, filepath.Join(root, f))
+		}
+	}
+	if plan == nil && len(buildFiles) > 0 {
+		warn("Your Dockerfile has changes that aren't committed; they'll be included in scarlet's commit.")
+	}
+	if len(buildFiles) > 0 {
+		if err := offerTestBuild(root); err != nil {
+			return err
+		}
+	}
 	wfPath := filepath.Join(root, ".github", "workflows", gh.Workflow)
 
 	// ---- server ----
@@ -119,6 +140,11 @@ func Run() error {
 	if existing != nil {
 		name, branch, port, health = existing.Name, existing.Branch, strconv.Itoa(existing.Port), existing.Healthcheck
 	}
+	portDesc := "The port your app listens on inside the container (scarlet also sets $PORT)."
+	if plan != nil {
+		port, health = strconv.Itoa(plan.Port), plan.Health
+		portDesc = "The generated Dockerfile listens on $PORT, which scarlet sets to this. The default is fine."
+	}
 	nameFree := func(s string) error {
 		if err := validName(s); err != nil {
 			return err
@@ -132,7 +158,7 @@ func Run() error {
 		huh.NewInput().Title("App name").Description("How it shows up in scarlet, and in container names on the server.").
 			Value(&name).Validate(nameFree),
 		huh.NewInput().Title("Branch to build").Value(&branch).Validate(required),
-		huh.NewInput().Title("Container port").Description("The port your app listens on inside the container (scarlet also sets $PORT).").
+		huh.NewInput().Title("Container port").Description(portDesc).
 			Value(&port).Validate(validPort),
 		huh.NewInput().Title("Health check path").
 			Description("Must return 2xx/3xx before traffic switches over. Leave empty to only check the container stays up.").
@@ -176,7 +202,9 @@ func Run() error {
 		return err
 	}
 
-	if err := askEnvFiles(ctx, app, root); err != nil {
+	if plan != nil && plan.Static {
+		step("Static site: no env files needed on the server. Build-time values (like VITE_*) come from committed .env files.")
+	} else if err := askEnvFiles(ctx, app, root); err != nil {
 		return err
 	}
 
@@ -200,7 +228,97 @@ func Run() error {
 		warn("Point DNS for %s at %s (A/AAAA record) so HTTPS certificates can be issued.", strings.Join(domains, ", "), server.Host)
 	}
 
-	return commitAndPush(root, wfPath, branch)
+	return commitAndPush(root, append(buildFiles, wfPath), branch)
+}
+
+// generateDockerfile detects the project type, shows the Dockerfile it would
+// write, and writes it after confirmation.
+func generateDockerfile(root string) (*gen.Plan, error) {
+	plans, err := gen.Detect(root)
+	if errors.Is(err, gen.ErrUnknown) {
+		return nil, errors.New("there's no Dockerfile, and scarlet couldn't tell what kind of project this is " +
+			"(it knows Vite/React/Vue/Svelte sites, Next.js, Node servers, Go and plain HTML). Add a Dockerfile and re-run `scarlet init`")
+	} else if err != nil {
+		return nil, err
+	}
+	plan := plans[0]
+	if len(plans) > 1 {
+		opts := make([]huh.Option[int], len(plans))
+		for i, p := range plans {
+			opts[i] = huh.NewOption(fmt.Sprintf("%s in %s", p.Label, p.Dir), i)
+		}
+		choice := 0
+		if err := huh.NewSelect[int]().Title("No Dockerfile yet. Which app should scarlet build?").
+			Options(opts...).Value(&choice).Run(); err != nil {
+			return nil, err
+		}
+		plan = plans[choice]
+	}
+
+	where := ""
+	if plan.Dir != "." {
+		where = " in " + plan.Dir + "/"
+	}
+	ok("No Dockerfile yet. Detected a %s%s", plan.Label, where)
+	fmt.Println(boxStyle.Render(strings.TrimRight(plan.Dockerfile, "\n")))
+	for _, n := range plan.Notes {
+		fmt.Println(dimStyle.Render("  " + n))
+	}
+	write := true
+	if err := huh.NewConfirm().Title("Write this Dockerfile (and a .dockerignore)?").
+		Description("You can edit it any time; scarlet won't overwrite it.").Value(&write).Run(); err != nil {
+		return nil, err
+	}
+	if !write {
+		return nil, errors.New("scarlet needs a Dockerfile to build images. Add your own and re-run `scarlet init`")
+	}
+	written, err := plan.Write(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range written {
+		ok("Wrote %s", rel(root, f))
+	}
+	return &plan, nil
+}
+
+// offerTestBuild builds the image locally so build errors show up now,
+// not minutes later on GitHub.
+func offerTestBuild(root string) error {
+	if exec.Command("docker", "info").Run() != nil {
+		return nil // no local Docker; GitHub will be the first build
+	}
+	test := true
+	if err := huh.NewConfirm().Title("Test the build locally before pushing?").
+		Description("Runs `docker build` on your machine (about a minute) so errors show up now instead of on GitHub.").
+		Value(&test).Run(); err != nil {
+		return err
+	}
+	if !test {
+		return nil
+	}
+	step("Building locally (this is exactly what GitHub Actions will run)")
+	tag := "scarlet-init-test:latest"
+	cmd := exec.Command("docker", "build", "--platform", "linux/amd64", "-t", tag, ".")
+	cmd.Dir = root
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	err := cmd.Run()
+	_ = exec.Command("docker", "rmi", "-f", tag).Run()
+	if err != nil {
+		fmt.Println()
+		return errors.New("the build failed (see above), so nothing was committed or pushed. Fix it, then re-run `scarlet init`")
+	}
+	ok("Local build works")
+	return nil
+}
+
+// uncommitted reports whether file exists and isn't committed as-is.
+func uncommitted(root, file string) bool {
+	if _, err := os.Stat(filepath.Join(root, file)); err != nil {
+		return false
+	}
+	out, err := git(root, "status", "--porcelain", "--", file)
+	return err == nil && out != ""
 }
 
 // ensureServerReady bootstraps the server if needed and returns its facts.
@@ -524,28 +642,33 @@ func writeWorkflow(path string, app *config.App) error {
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
-func commitAndPush(root, wfPath, branch string) error {
+func commitAndPush(root string, files []string, branch string) error {
 	current, _ := git(root, "rev-parse", "--abbrev-ref", "HEAD")
+	var names []string
+	for _, f := range files {
+		names = append(names, rel(root, f))
+	}
 	fmt.Println()
-	title := "Commit the workflow and push to start the first build?"
+	title := fmt.Sprintf("Commit %s and push to start the first build?", strings.Join(names, ", "))
 	if current != branch {
-		title = fmt.Sprintf("Commit the workflow on %q and push? (builds start once this reaches %q)", current, branch)
+		title = fmt.Sprintf("Commit %s on %q and push? (builds start once this reaches %q)", strings.Join(names, ", "), current, branch)
 	}
 	doIt := true
 	if err := huh.NewConfirm().Title(title).Value(&doIt).Run(); err != nil {
 		return err
 	}
 	if !doIt {
-		fmt.Println(dimStyle.Render("  When ready: git add .github/workflows/scarlet.yml && git commit -m \"ci: set up scarlet\" && git push"))
+		fmt.Println(dimStyle.Render("  When ready: git add " + strings.Join(names, " ") + " && git commit -m \"ci: set up scarlet\" && git push"))
 		return nil
 	}
-	if _, err := git(root, "add", rel(root, wfPath)); err != nil {
+	if _, err := git(root, append([]string{"add", "--"}, names...)...); err != nil {
 		return err
 	}
 	if _, err := git(root, "diff", "--cached", "--quiet"); err == nil {
 		ok("Nothing new to commit")
 	} else {
-		if _, err := git(root, "commit", "-m", "ci: set up scarlet build + deploy"); err != nil {
+		// Only these paths: anything else you had staged stays staged, uncommitted.
+		if _, err := git(root, append([]string{"commit", "-m", "ci: set up scarlet build + deploy", "--"}, names...)...); err != nil {
 			return err
 		}
 		ok("Committed")
