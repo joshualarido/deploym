@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"scarlet/internal/config"
+	"scarlet/internal/editor"
 	"scarlet/internal/gh"
 	"scarlet/internal/vps"
 )
@@ -28,6 +29,8 @@ const (
 	hChooseRedeploy
 	hChooseLogs
 	hChooseStop
+	hChooseEdit
+	hEdit
 	hRunning
 	hDone
 )
@@ -64,6 +67,9 @@ type history struct {
 	lineCh  <-chan string
 	doneCh  <-chan error
 	changed bool // something was deployed; parent should refresh
+
+	editor  *editor.Model
+	editEnv string
 }
 
 // messages are tagged with the history id so a stale screen's replies are dropped.
@@ -86,6 +92,12 @@ type hDoneMsg struct {
 	err error
 }
 type backMsg struct{ changed bool }
+type hEnvMsg struct {
+	id      int
+	env     string
+	content string
+	err     error
+}
 
 func newHistory(id int, app *config.App, current map[string]vps.Container, w, h int) *history {
 	if current == nil {
@@ -187,6 +199,19 @@ func (m *history) update(msg tea.Msg) tea.Cmd {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.clampScroll()
+		if m.editor != nil {
+			m.editor.SetSize(m.width, m.height)
+		}
+	case hEnvMsg:
+		if msg.id != m.id {
+			return nil
+		}
+		m.loading = false
+		if msg.err != nil {
+			m.flash = "Couldn't read the env file: " + msg.err.Error()
+			return nil
+		}
+		return m.openEditor(msg.env, msg.content)
 	case hDataMsg:
 		if msg.id != m.id {
 			return nil
@@ -233,12 +258,67 @@ func (m *history) update(msg tea.Msg) tea.Cmd {
 	case tea.KeyMsg:
 		return m.key(msg)
 	}
+	if m.mode == hEdit && m.editor != nil {
+		return m.editorUpdate(msg)
+	}
+	return nil
+}
+
+func (m *history) loadEnv(env string) tea.Cmd {
+	if _, ok := m.app.Environments[env]; !ok {
+		m.flash = m.app.Name + " has no " + env + " environment"
+		return nil
+	}
+	m.loading = true
+	app, id := m.app, m.id
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		out, err := vps.PullEnv(ctx, app, env)
+		return hEnvMsg{id, env, out, err}
+	}
+}
+
+func (m *history) openEditor(env, content string) tea.Cmd {
+	app := m.app
+	title := app.Name + "/" + env + "  " + vps.EnvFilePath(app.Name, env)
+	m.editor = editor.New(title, content, func(c string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return vps.PushEnv(ctx, app, env, []byte(c))
+	})
+	m.editor.SetSize(m.width, m.height)
+	m.mode, m.editEnv = hEdit, env
+	return m.editor.Init()
+}
+
+// editorUpdate forwards msg to the editor and returns to the list once it closes.
+func (m *history) editorUpdate(msg tea.Msg) tea.Cmd {
+	cmd := m.editor.Update(msg)
+	if !m.editor.Closed() {
+		return cmd
+	}
+	saved, env := m.editor.Saved, m.editEnv
+	m.editor, m.mode = nil, hList
+	if !saved {
+		m.flash = "No changes saved"
+		return nil
+	}
+	cur, ok := m.current[env]
+	if !ok {
+		m.flash = "Saved. Nothing deployed on " + env + " yet; the next deploy picks it up."
+		return nil
+	}
+	m.confirm(action{kind: "deploy", env: env, sha: cur.SHA, message: cur.Message,
+		title: fmt.Sprintf("Env saved. Redeploy %s now to apply it?", env)})
 	return nil
 }
 
 func (m *history) key(k tea.KeyMsg) tea.Cmd {
 	s := k.String()
 	switch m.mode {
+	case hEdit:
+		return m.editorUpdate(k)
 	case hRunning:
 		return nil
 	case hDone:
@@ -254,7 +334,7 @@ func (m *history) key(k tea.KeyMsg) tea.Cmd {
 		}
 		m.mode, m.flash = hList, "Cancelled"
 		return nil
-	case hChooseRedeploy, hChooseLogs, hChooseStop:
+	case hChooseRedeploy, hChooseLogs, hChooseStop, hChooseEdit:
 		mode := m.mode
 		m.mode = hList
 		env := map[string]string{"s": config.Staging, "p": config.Production}[s]
@@ -266,6 +346,8 @@ func (m *history) key(k tea.KeyMsg) tea.Cmd {
 			return m.logs(env)
 		case hChooseStop:
 			m.askStopStart(env)
+		case hChooseEdit:
+			return m.loadEnv(env)
 		default:
 			m.askRedeploy(env)
 		}
@@ -310,6 +392,8 @@ func (m *history) key(k tea.KeyMsg) tea.Cmd {
 		m.mode = hChooseLogs
 	case "x":
 		m.mode = hChooseStop
+	case "e":
+		m.mode = hChooseEdit
 	case "b":
 		if c, ok := m.selected(); ok {
 			m.confirm(action{kind: "rebuild", sha: c.SHA, title: fmt.Sprintf("Rebuild the image for “%s”?", truncate(c.Message, 50))})
@@ -508,6 +592,9 @@ func (m *history) commitMessage(sha string) string {
 }
 
 func (m *history) view(spin string) string {
+	if m.mode == hEdit && m.editor != nil {
+		return m.editor.View()
+	}
 	if m.mode == hRunning || m.mode == hDone {
 		return m.viewRun(spin)
 	}
@@ -558,6 +645,8 @@ func (m *history) view(spin string) string {
 		b.WriteString(" " + sYellow.Render("Redeploy which environment?") + sDim.Render("  [s]taging  [p]roduction"))
 	case hChooseStop:
 		b.WriteString(" " + sYellow.Render("Stop/start which environment?") + sDim.Render("  [s]taging  [p]roduction"))
+	case hChooseEdit:
+		b.WriteString(" " + sYellow.Render("Edit env for which environment?") + sDim.Render("  [s]taging  [p]roduction"))
 	case hChooseLogs:
 		b.WriteString(" " + sYellow.Render("Logs for which environment?") + sDim.Render("  [s]taging  [p]roduction  (ctrl+c to leave logs)"))
 	default:
@@ -568,7 +657,7 @@ func (m *history) view(spin string) string {
 		}
 	}
 	b.WriteString("\n")
-	b.WriteString(sDim.Render(truncate(" s staging · p prod · P promote · R redeploy · x stop/start · l logs · b rebuild · o/O open · r refresh · esc back · q quit", m.width)))
+	b.WriteString(sDim.Render(truncate(" s staging · p prod · P promote · R redeploy · x stop/start · e env · l logs · b rebuild · o/O open · r refresh · esc back · q quit", m.width)))
 	return b.String()
 }
 

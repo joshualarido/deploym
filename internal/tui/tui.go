@@ -165,7 +165,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		if msg.String() == "ctrl+c" {
+		if msg.String() == "ctrl+c" && !(m.screen == scrHistory && m.hist.mode == hEdit) {
 			return m, tea.Quit
 		}
 		switch m.screen {

@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"scarlet/internal/config"
+	"scarlet/internal/editor"
 	"scarlet/internal/fleet"
 	"scarlet/internal/gh"
 	"scarlet/internal/initflow"
@@ -494,7 +495,62 @@ func envCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.AddCommand(push, pull)
+	var noRedeploy bool
+	edit := &cobra.Command{
+		Use:   "edit [app] <env>",
+		Short: "Edit the server's .env in a built-in editor, then offer to redeploy",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			app, rest, err := resolve(args, 1, 1, "env edit [app] <env>")
+			if err != nil {
+				return err
+			}
+			env := rest[0]
+			if _, err := app.Env(env); err != nil {
+				return err
+			}
+			c, cancel := ctx()
+			out, err := vps.PullEnv(c, app, env)
+			cancel()
+			if err != nil {
+				return err
+			}
+			saved, err := editor.Run(app.Name+"/"+env+"  "+vps.EnvFilePath(app.Name, env), out, func(content string) error {
+				c, cancel := ctx()
+				defer cancel()
+				return vps.PushEnv(c, app, env, []byte(content))
+			})
+			if err != nil {
+				return err
+			}
+			if !saved {
+				fmt.Println(sDim.Render("No changes saved."))
+				return nil
+			}
+			fmt.Println(sOK.Render("✓ ") + "Saved " + app.Name + "/" + env + " env on the server")
+			if noRedeploy {
+				fmt.Println(sDim.Render("Apply with: scarlet redeploy " + app.Name + " " + env))
+				return nil
+			}
+			k, err := currentOn(app, env)
+			if err != nil {
+				fmt.Println(sDim.Render("Nothing deployed yet; the next deploy picks it up."))
+				return nil
+			}
+			ok := true
+			if err := huh.NewConfirm().Title(fmt.Sprintf("Redeploy %s/%s now to apply it?", app.Name, env)).
+				Value(&ok).Run(); err != nil {
+				return err
+			}
+			if !ok {
+				fmt.Println(sDim.Render("Apply later with: scarlet redeploy " + app.Name + " " + env))
+				return nil
+			}
+			return doDeploy(app, env, k.SHA, k.Message, true)
+		},
+	}
+	edit.Flags().BoolVar(&noRedeploy, "no-redeploy", false, "don't offer to redeploy after saving")
+	c.AddCommand(push, pull, edit)
 	return c
 }
 
