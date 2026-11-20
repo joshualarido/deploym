@@ -45,6 +45,7 @@ and lets you point staging or production at any commit, on any of your servers.
   scarlet               dashboard: servers → apps → commit history (works anywhere)
   scarlet init          set up a project (run inside its repo)
   scarlet server add    add a server you (or a teammate) already set up
+  scarlet doctor        check this machine and your servers, with fixes
 
 Commands that act on an app take its name first, e.g. ` + "`scarlet deploy api staging`" + `.
 Inside a repo set up with scarlet, the name can be left out.`,
@@ -70,7 +71,7 @@ Inside a repo set up with scarlet, the name can be left out.`,
 			RunE:  func(*cobra.Command, []string) error { return initflow.Run() },
 		},
 		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(),
-		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(),
+		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(), doctorCmd(),
 	)
 	update.Cleanup()
 
