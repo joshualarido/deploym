@@ -8,12 +8,44 @@ Build every commit, deploy any of them to your servers.
 
 ## Install
 
-Requirements: Go 1.22+, `git`, the [GitHub CLI](https://cli.github.com) (`gh auth login`), and key-based `ssh` to your servers.
+You need `git`, `ssh` that can log in to your servers with a key (no password prompt), and the [GitHub CLI](https://cli.github.com), logged in with `gh auth login`. The repo is private, so scarlet is downloaded through `gh`.
+
+**Windows** (PowerShell). The OpenSSH client comes with Windows 10 and 11.
+
+```powershell
+winget install GitHub.cli             # skip what you already have,
+winget install Git.Git                # then reopen PowerShell
+gh auth login
+
+$dir = "$env:LOCALAPPDATA\Programs\scarlet"
+New-Item -ItemType Directory -Force $dir | Out-Null
+gh release download -R Artefak-Works/scarlet-cli -p scarlet_windows_amd64.exe -O "$dir\scarlet.exe" --clobber
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
+```
+
+Reopen PowerShell, then run `scarlet doctor`. On an ARM laptop, use `scarlet_windows_arm64.exe` instead.
+
+**macOS / Linux**
 
 ```sh
-go install .                                          # puts `scarlet` in ~/go/bin
-echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc   # once, if ~/go/bin isn't on your PATH
+mkdir -p ~/.local/bin
+gh release download -R Artefak-Works/scarlet-cli --clobber -O ~/.local/bin/scarlet \
+  -p "scarlet_$(uname -s | tr A-Z a-z)_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+chmod +x ~/.local/bin/scarlet          # make sure ~/.local/bin is on your PATH
 ```
+
+After that, `scarlet update` installs new releases. To build from source instead you need Go 1.26+: `go install .` in this repo.
+
+### Joining as a teammate
+
+1. Install scarlet (above).
+2. Add each server you already have SSH access to: `scarlet server add deploy@1.2.3.4 --name prod-1`.
+3. Run `scarlet doctor`. It checks your tools and every server, and prints the fix for anything that's off.
+4. Run `scarlet`.
+
+App config lives on the servers, so you see the same apps and history as everyone else. Deploys are credited to your GitHub login. Docker on your own machine is optional: `scarlet init` only uses it to test a build before pushing.
+
+If you log in to a server as a different Linux user than whoever set it up, `doctor` may report that your user can't run docker or isn't logged in to ghcr.io. It tells you how to fix both.
 
 ## Getting started
 
@@ -59,6 +91,8 @@ Commands that act on an app take its name first. Inside a set-up repo you can le
 | `scarlet env push [app] <env> <file>` / `env pull` | Env vars, stored on the server and never in git |
 | `scarlet remove <app>` | Delete an app from its server |
 | `scarlet server add/list/remove/setup` | Manage servers |
+| `scarlet doctor` | Check this machine and every server, with fixes |
+| `scarlet update` | Install the newest release |
 
 `-s <server>` limits any command to one server, if two servers have an app with the same name. Production deploys ask for confirmation; pass `-y` to skip it.
 
@@ -98,6 +132,16 @@ A deploy goes through these steps:
 6. Prune old images.
 
 If any step fails, the old version keeps serving. Environments without a domain use `host_port`, which means a few seconds of downtime per deploy.
+
+## Releasing scarlet
+
+Push a tag and GitHub Actions builds binaries for macOS, Linux and Windows and publishes them as a release:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Everyone then gets it with `scarlet update`. CI also runs the tests on all three systems on every push.
 
 ## Tests
 
