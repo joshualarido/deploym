@@ -27,12 +27,13 @@ const (
 	hConfirm
 	hChooseRedeploy
 	hChooseLogs
+	hChooseStop
 	hRunning
 	hDone
 )
 
 type action struct {
-	kind    string // deploy | rebuild
+	kind    string // deploy | rebuild | stop | start
 	env     string
 	sha     string
 	message string
@@ -163,6 +164,8 @@ func (m *history) start(a action) tea.Cmd {
 		case "deploy":
 			err = vps.Deploy(context.Background(), app, vps.DeployRequest{
 				Env: a.env, SHA: a.sha, Message: a.message, Actor: gh.Actor()}, w)
+		case "stop", "start":
+			err = vps.SetRunning(context.Background(), app, a.env, a.kind == "start", w)
 		case "rebuild":
 			fmt.Fprintf(w, "==> Triggering a build of %s on GitHub Actions\n", gh.Short(a.sha))
 			if err = gh.Rebuild(app.Repo, app.Branch, a.sha); err == nil {
@@ -223,7 +226,7 @@ func (m *history) update(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		m.mode, m.runErr = hDone, msg.err
-		if msg.err == nil && m.ran.kind == "deploy" {
+		if msg.err == nil && m.ran.kind != "rebuild" {
 			m.changed = true
 		}
 		return m.load(true)
@@ -251,17 +254,21 @@ func (m *history) key(k tea.KeyMsg) tea.Cmd {
 		}
 		m.mode, m.flash = hList, "Cancelled"
 		return nil
-	case hChooseRedeploy, hChooseLogs:
+	case hChooseRedeploy, hChooseLogs, hChooseStop:
 		mode := m.mode
 		m.mode = hList
 		env := map[string]string{"s": config.Staging, "p": config.Production}[s]
 		if env == "" {
 			return nil
 		}
-		if mode == hChooseLogs {
+		switch mode {
+		case hChooseLogs:
 			return m.logs(env)
+		case hChooseStop:
+			m.askStopStart(env)
+		default:
+			m.askRedeploy(env)
 		}
-		m.askRedeploy(env)
 		return nil
 	}
 
@@ -301,6 +308,8 @@ func (m *history) key(k tea.KeyMsg) tea.Cmd {
 		m.mode = hChooseRedeploy
 	case "l":
 		m.mode = hChooseLogs
+	case "x":
+		m.mode = hChooseStop
 	case "b":
 		if c, ok := m.selected(); ok {
 			m.confirm(action{kind: "rebuild", sha: c.SHA, title: fmt.Sprintf("Rebuild the image for “%s”?", truncate(c.Message, 50))})
@@ -365,6 +374,22 @@ func (m *history) askRedeploy(env string) {
 	}
 	m.confirm(action{kind: "deploy", env: env, sha: cur.SHA, message: cur.Message,
 		title: fmt.Sprintf("Redeploy %s? Recreates the container with the same commit (picks up env changes).", env)})
+}
+
+// askStopStart stops env if it's running, or starts it again if it's stopped.
+func (m *history) askStopStart(env string) {
+	cur, ok := m.current[env]
+	if !ok {
+		m.flash = "Nothing deployed to " + env + " yet"
+		return
+	}
+	if cur.Running() {
+		m.confirm(action{kind: "stop", env: env, sha: cur.SHA, message: cur.Message,
+			title: fmt.Sprintf("Stop %s? It goes offline until you start it again (x).", env)})
+		return
+	}
+	m.confirm(action{kind: "start", env: env, sha: cur.SHA, message: cur.Message,
+		title: fmt.Sprintf("Start %s again on “%s”?", env, truncate(deployTitle(cur), 40))})
 }
 
 func (m *history) confirm(a action) { m.mode, m.pending = hConfirm, a }
@@ -531,6 +556,8 @@ func (m *history) view(spin string) string {
 		b.WriteString(" " + sYellow.Render(m.pending.title) + sDim.Render("  [y/N]"))
 	case hChooseRedeploy:
 		b.WriteString(" " + sYellow.Render("Redeploy which environment?") + sDim.Render("  [s]taging  [p]roduction"))
+	case hChooseStop:
+		b.WriteString(" " + sYellow.Render("Stop/start which environment?") + sDim.Render("  [s]taging  [p]roduction"))
 	case hChooseLogs:
 		b.WriteString(" " + sYellow.Render("Logs for which environment?") + sDim.Render("  [s]taging  [p]roduction  (ctrl+c to leave logs)"))
 	default:
@@ -541,7 +568,7 @@ func (m *history) view(spin string) string {
 		}
 	}
 	b.WriteString("\n")
-	b.WriteString(sDim.Render(truncate(" s staging · p prod · P promote · R redeploy · l logs · b rebuild · o/O open · r refresh · esc back · q quit", m.width)))
+	b.WriteString(sDim.Render(truncate(" s staging · p prod · P promote · R redeploy · x stop/start · l logs · b rebuild · o/O open · r refresh · esc back · q quit", m.width)))
 	return b.String()
 }
 
@@ -572,6 +599,10 @@ func (m *history) viewRun(spin string) string {
 		title = fmt.Sprintf("Deploying “%s” → %s", truncate(m.ran.message, 50), m.ran.env)
 	case "rebuild":
 		title = "Rebuilding " + gh.Short(m.ran.sha)
+	case "stop":
+		title = "Stopping " + m.ran.env
+	case "start":
+		title = "Starting " + m.ran.env
 	}
 	switch {
 	case m.mode == hRunning:

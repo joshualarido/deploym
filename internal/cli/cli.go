@@ -72,7 +72,7 @@ Inside a repo set up with scarlet, the name can be left out.`,
 			Short: "Set up build + deploy for the repo you're in (interactive)",
 			RunE:  func(*cobra.Command, []string) error { return initflow.Run() },
 		},
-		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(),
+		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(), stopCmd(), startCmd(),
 		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(), doctorCmd(), checkCmd(), skillCmd(),
 	)
 	update.Cleanup()
@@ -300,6 +300,72 @@ func rollbackCmd() *cobra.Command {
 	}
 	c.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
 	return c
+}
+
+func stopCmd() *cobra.Command {
+	var yes bool
+	c := &cobra.Command{
+		Use:   "stop [app] <env>",
+		Short: "Stop an environment's container (kept, so `scarlet start` brings it back)",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			app, rest, err := resolve(args, 1, 1, "stop [app] <env>")
+			if err != nil {
+				return err
+			}
+			env := rest[0]
+			if _, err := app.Env(env); err != nil {
+				return err
+			}
+			if !yes && env == config.Production {
+				ok := false
+				if err := huh.NewConfirm().Title(fmt.Sprintf("Stop %s/production? It goes offline until you start it.", app.Name)).
+					Value(&ok).Run(); err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
+			}
+			return setRunning(app, env, false)
+		},
+	}
+	c.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
+	return c
+}
+
+func startCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "start [app] <env>",
+		Short: "Start a stopped environment again (same commit)",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			app, rest, err := resolve(args, 1, 1, "start [app] <env>")
+			if err != nil {
+				return err
+			}
+			return setRunning(app, rest[0], true)
+		},
+	}
+}
+
+func setRunning(app *config.App, env string, running bool) error {
+	c, cancel := ctx()
+	defer cancel()
+	err := vps.SetRunning(c, app, env, running, os.Stdout)
+	var busy *vps.BusyError
+	if errors.As(err, &busy) {
+		return errors.New(strings.TrimPrefix(strings.TrimSpace(busy.Msg), "!! "))
+	}
+	if err != nil {
+		return err
+	}
+	state := "stopped"
+	if running {
+		state = "running"
+	}
+	fmt.Println(sOK.Render("✓ ") + app.Name + "/" + env + " is " + state)
+	return nil
 }
 
 func currentOn(app *config.App, env string) (vps.Container, error) {

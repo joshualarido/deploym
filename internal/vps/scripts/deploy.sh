@@ -85,8 +85,9 @@ if [ -n "$HOST_PORT" ] && [ "$HOST_PORT" != "0" ]; then
   LOCAL_PORT="$HOST_PORT"
   if [ -n "$OLD" ]; then
     step "Stopping previous container (port $HOST_PORT can only be bound once)"
+    # Only restart what was running on failure; a stopped env stays stopped.
+    STOPPED_OLD="$(docker ps -q --filter "label=scarlet.app=$APP" --filter "label=scarlet.env=$ENV_NAME")"
     docker stop $OLD >/dev/null
-    STOPPED_OLD=1
   fi
 elif [ "$PROXY_MODE" = "system" ]; then
   if ! LOCAL_PORT="$(pick_port)"; then echo "!! No free port in 20000-29999" >&2; exit 1; fi
@@ -97,7 +98,7 @@ else
 fi
 
 restore_old() {
-  if [ -n "$STOPPED_OLD" ]; then docker start $OLD >/dev/null 2>&1 || true; fi
+  if [ -n "$STOPPED_OLD" ]; then docker start $STOPPED_OLD >/dev/null 2>&1 || true; fi
 }
 
 abort() {

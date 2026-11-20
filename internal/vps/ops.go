@@ -31,6 +31,8 @@ var (
 	appsScript string
 	//go:embed scripts/remove.sh
 	removeScript string
+	//go:embed scripts/stop.sh
+	stopScript string
 	//go:embed scripts/lib.sh
 	libScript string
 )
@@ -223,6 +225,28 @@ func Deploy(ctx context.Context, app *config.App, d DeployRequest, w io.Writer) 
 		case 4:
 			return &BusyError{Msg: ee.Stderr}
 		}
+	}
+	return err
+}
+
+// ---- stop / start ----
+
+// SetRunning stops (running=false) or starts app/env's container. A stopped
+// container is kept, so starting it again needs no image pull or rebuild.
+func SetRunning(ctx context.Context, app *config.App, env string, running bool, w io.Writer) error {
+	if _, err := app.Env(env); err != nil {
+		return err
+	}
+	action := "stop"
+	if running {
+		action = "start"
+	}
+	err := Stream(ctx, app.Server, buildScript(map[string]string{
+		"APP": app.Name, "ENV_NAME": env, "ACTION": action,
+	}, stopScript), w)
+	var ee *ExitError
+	if errors.As(err, &ee) && ee.Code == 4 {
+		return &BusyError{Msg: ee.Stderr}
 	}
 	return err
 }

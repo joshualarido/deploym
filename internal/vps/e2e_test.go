@@ -247,6 +247,39 @@ func TestE2EDeploy(t *testing.T) {
 		}
 	}
 
+	// 8b. stop/start production (host port). A failed deploy while stopped
+	// must not bring the stopped container back.
+	prodUp := func() bool {
+		resp, err := http.Get("http://localhost:18080/")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return true
+	}
+	var sb bytes.Buffer
+	if err := SetRunning(ctx, app, config.Production, false, &sb); err != nil {
+		t.Fatalf("stop: %v\n%s", err, sb.String())
+	}
+	if prodUp() {
+		t.Fatal("prod still serving after stop")
+	}
+	if cur, _ := Current(ctx, app); cur[config.Production].Running() || cur[config.Production].SHA != sha("v2") {
+		t.Fatalf("stopped prod = %+v", cur[config.Production])
+	}
+	if _, err := deploy(config.Production, "bad"); err == nil {
+		t.Fatal("bad prod deploy should fail")
+	}
+	if prodUp() {
+		t.Fatal("failed deploy restarted a stopped environment")
+	}
+	if err := SetRunning(ctx, app, config.Production, true, &sb); err != nil {
+		t.Fatalf("start: %v\n%s", err, sb.String())
+	}
+	if !prodUp() {
+		t.Fatal("prod not serving after start")
+	}
+
 	// 9. a second app on the same domain under /api, with a volume and a
 	// release command. The release runs before the container starts and its
 	// writes land in the volume, which survives the next deploy.
