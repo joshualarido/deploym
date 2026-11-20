@@ -168,7 +168,7 @@ CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile"]
 	if port := sh(t, "docker", "port", ids[0]); !strings.HasPrefix(port, "3000/tcp -> 127.0.0.1:2") {
 		t.Fatalf("container should only listen on 127.0.0.1:2xxxx, got %q", port)
 	}
-	site := hostExec(t, "cat", "/opt/scarlet/caddy/sites/e2e.staging.caddy")
+	site := hostExec(t, "cat", "/opt/scarlet/caddy/sites/_staging.e2e.localhost.caddy")
 	if !strings.Contains(site, "reverse_proxy 127.0.0.1:2") {
 		t.Fatalf("site file = %q", site)
 	}
@@ -185,7 +185,7 @@ CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile"]
 	if got := fetch("existing.e2e.localhost"); got != "existing ok" {
 		t.Fatalf("existing site broke after failed reload: %q", got)
 	}
-	if !strings.Contains(hostExec(t, "cat", "/opt/scarlet/caddy/sites/e2e.staging.caddy"), strings.TrimPrefix(site, "")) {
+	if !strings.Contains(hostExec(t, "cat", "/opt/scarlet/caddy/sites/_staging.e2e.localhost.caddy"), strings.TrimPrefix(site, "")) {
 		t.Fatal("site file wasn't restored after the failed reload")
 	}
 	if n := len(running(t, config.Staging)); n != 1 {

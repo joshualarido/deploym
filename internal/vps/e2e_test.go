@@ -35,13 +35,19 @@ func sh(t *testing.T, name string, args ...string) string {
 func quiet(name string, args ...string) { _ = exec.Command(name, args...).Run() }
 
 func cleanup() {
-	out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=scarlet.app=e2e").Output()
-	for _, id := range strings.Fields(string(out)) {
-		quiet("docker", "rm", "-f", id)
+	for _, a := range []string{"e2e", "e2eapi"} {
+		out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=scarlet.app="+a).Output()
+		for _, id := range strings.Fields(string(out)) {
+			quiet("docker", "rm", "-f", id)
+		}
+		vols, _ := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=scarlet.app="+a).Output()
+		for _, v := range strings.Fields(string(vols)) {
+			quiet("docker", "volume", "rm", "-f", v)
+		}
 	}
 	quiet("docker", "rm", "-f", "scarlet-caddy", "scarlet-e2e-registry", "scarlet-e2e-host")
 	quiet("docker", "network", "rm", "scarlet")
-	for _, tag := range []string{"v1", "v2", "bad"} {
+	for _, tag := range []string{"v1", "v2", "bad", "api"} {
 		quiet("docker", "rmi", "-f", reg+":"+tag+strings.Repeat("0", 38))
 	}
 }
@@ -63,9 +69,14 @@ func sha(tag string) string { return tag + strings.Repeat("0", 40-len(tag)) }
 
 func viaCaddy(t *testing.T, domain string) string {
 	t.Helper()
+	return viaCaddyPath(t, domain, "/")
+}
+
+func viaCaddyPath(t *testing.T, domain, path string) string {
+	t.Helper()
 	ip := sh(t, "docker", "inspect", "-f", "{{(index .NetworkSettings.Networks \"scarlet\").IPAddress}}", "scarlet-caddy")
 	return sh(t, "docker", "run", "--rm", "--network", "scarlet", "curlimages/curl:8.11.1", "-sk",
-		"--resolve", domain+":443:"+ip, "https://"+domain+"/")
+		"--resolve", domain+":443:"+ip, "https://"+domain+path)
 }
 
 func running(t *testing.T, env string) []string {
@@ -102,6 +113,11 @@ func TestE2EDeploy(t *testing.T) {
 	buildImage(t, imgDir, "v1", `["sh","-c","httpd -f -p $PORT -h /www"]`)
 	buildImage(t, imgDir, "v2", `["sh","-c","httpd -f -p $PORT -h /www"]`)
 	buildImage(t, imgDir, "bad", `["sh","-c","echo boom; exit 1"]`)
+	// An API that serves its data volume, for volumes/release/path routes.
+	apiDF := filepath.Join(imgDir, "Dockerfile.api")
+	os.WriteFile(apiDF, []byte("FROM busybox:1.36\nRUN mkdir /data\nENTRYPOINT [\"sh\",\"-c\"]\nCMD [\"httpd -f -p $PORT -h /data\"]\n"), 0o644)
+	sh(t, "docker", "build", "-q", "-f", apiDF, "-t", reg+"-api:"+sha("api"), imgDir)
+	sh(t, "docker", "push", "-q", reg+"-api:"+sha("api"))
 
 	app := &config.App{
 		Name: "e2e", Repo: "acme/e2e", Image: reg, Port: 3000, Healthcheck: "/",
@@ -231,7 +247,64 @@ func TestE2EDeploy(t *testing.T) {
 		}
 	}
 
-	// 9. remove the app entirely
+	// 9. a second app on the same domain under /api, with a volume and a
+	// release command. The release runs before the container starts and its
+	// writes land in the volume, which survives the next deploy.
+	api := &config.App{
+		Name: "e2eapi", Repo: "acme/e2eapi", Image: reg + "-api", Port: 3001, Healthcheck: "/marker",
+		Volumes: []string{"data:/data"},
+		Release: "echo migrated >> /data/marker",
+		Environments: map[string]config.Environment{
+			config.Staging: {Domain: "staging.e2e.localhost", Path: "/api", StripPath: true},
+		},
+	}
+	if err := SaveApp(ctx, api); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		var buf bytes.Buffer
+		err := Deploy(ctx, api, DeployRequest{Env: config.Staging, SHA: sha("api"), Actor: "tester"}, &buf)
+		t.Logf("deploy api #%d:\n%s", i, buf.String())
+		if err != nil {
+			t.Fatalf("api deploy #%d: %v", i, err)
+		}
+	}
+	if got := viaCaddyPath(t, "staging.e2e.localhost", "/api/marker"); got != "migrated\nmigrated" {
+		t.Fatalf("/api/marker = %q, want two release runs kept in the volume", got)
+	}
+	if got := viaCaddy(t, "staging.e2e.localhost"); got != "v2" {
+		t.Fatalf("the web app should still own / on the shared domain, got %q", got)
+	}
+	// a failing release aborts before anything changes
+	api.Release = "echo nope; exit 3"
+	var rb bytes.Buffer
+	if err := Deploy(ctx, api, DeployRequest{Env: config.Staging, SHA: sha("api"), Actor: "tester"}, &rb); err == nil ||
+		!strings.Contains(rb.String(), "nope") {
+		t.Fatalf("failing release should abort and show output; err=%v\n%s", err, rb.String())
+	}
+	if got := viaCaddyPath(t, "staging.e2e.localhost", "/api/marker"); got != "migrated\nmigrated" {
+		t.Fatalf("after failed release /api/marker = %q", got)
+	}
+	// two apps can't claim the same domain + path
+	clash := &config.App{Name: "e2eclash", Repo: "acme/x", Image: reg, Port: 3000,
+		Environments: map[string]config.Environment{config.Staging: {Domain: "staging.e2e.localhost", Path: "/api"}}}
+	var cb bytes.Buffer
+	if err := Deploy(ctx, clash, DeployRequest{Env: config.Staging, SHA: sha("v1"), Actor: "tester"}, &cb); err == nil ||
+		!strings.Contains(err.Error(), "already routed to e2eapi/staging") {
+		t.Fatalf("clash: err=%v", err)
+	}
+	buf0 := bytes.Buffer{}
+	if err := RemoveApp(ctx, api, &buf0); err != nil {
+		t.Fatalf("remove api: %v", err)
+	}
+	if !strings.Contains(buf0.String(), "scarlet-e2eapi-staging-data") {
+		t.Fatalf("remove should list the kept volume:\n%s", buf0.String())
+	}
+	if got := viaCaddy(t, "staging.e2e.localhost"); got != "v2" {
+		t.Fatalf("after removing the api, / served %q", got)
+	}
+
+	// 10. remove the app entirely
 	var buf bytes.Buffer
 	if err := RemoveApp(ctx, app, &buf); err != nil {
 		t.Fatalf("remove: %v\n%s", err, buf.String())
@@ -242,7 +315,10 @@ func TestE2EDeploy(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "apps", "e2e")); !os.IsNotExist(err) {
 		t.Fatalf("app dir still exists")
 	}
-	if _, err := os.Stat(filepath.Join(root, "caddy", "sites", "e2e.staging.caddy")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "caddy", "routes", "e2e.staging.route")); !os.IsNotExist(err) {
+		t.Fatalf("route still exists")
+	}
+	if _, err := os.Stat(filepath.Join(root, "caddy", "sites", "_staging.e2e.localhost.caddy")); !os.IsNotExist(err) {
 		t.Fatalf("caddy site still exists")
 	}
 }

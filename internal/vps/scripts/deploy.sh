@@ -1,5 +1,6 @@
 # Deploys IMAGE:SHA as APP/ENV_NAME.
-# Vars: ROOT APP ENV_NAME IMAGE SHA PORT DOMAIN HOST_PORT HEALTH ACTOR MESSAGE
+# Vars: ROOT APP ENV_NAME IMAGE SHA PORT DOMAIN ROUTE_PATH STRIP_PATH HOST_PORT
+#       HEALTH ACTOR MESSAGE VOLUMES (newline-separated name:/path) RELEASE
 # Exit codes: 0 ok, 1 failed (previous version kept), 3 image not found,
 #             4 another deploy of this app/env is in progress.
 step() { echo "==> $*"; }
@@ -27,6 +28,25 @@ if [ -n "$DOMAIN" ] && [ "$PROXY_MODE" = "none" ]; then
   exit 1
 fi
 
+ROUTE_KEY="$APP.$ENV_NAME"
+ROUTE_FILE="$ROUTES/$ROUTE_KEY.route"
+if [ -n "$DOMAIN" ]; then
+  owner="$(route_owner "$DOMAIN" "${ROUTE_PATH:-/}" "$ROUTE_KEY")"
+  if [ -n "$owner" ]; then
+    echo "!! $DOMAIN${ROUTE_PATH} is already routed to ${owner%%.*}/${owner#*.}. Give one of them a different domain or path." >&2
+    exit 1
+  fi
+fi
+
+# Named volumes, one set per environment: scarlet-<app>-<env>-<name>.
+VOLARGS=()
+while IFS= read -r v; do
+  [ -n "$v" ] || continue
+  vol="scarlet-$APP-$ENV_NAME-${v%%:*}"
+  docker volume create --label scarlet.app="$APP" --label scarlet.env="$ENV_NAME" "$vol" >/dev/null
+  VOLARGS+=(-v "$vol:${v#*:}")
+done <<< "${VOLUMES:-}"
+
 # Pick an unused local port in 20000-29999 (system Caddy proxies to it).
 pick_port() {
   local used p
@@ -42,6 +62,16 @@ step "Pulling $IMAGE:${SHA:0:7}"
 if ! docker pull -q "$IMAGE:$SHA" >/dev/null; then
   echo "!! Image $IMAGE:${SHA:0:7} not found. Build still running, failed, or expired by retention?" >&2
   exit 3
+fi
+
+if [ -n "${RELEASE:-}" ]; then
+  step "Running release command: $RELEASE"
+  if ! docker run --rm --name "$NAME-release-$(date +%s)" --network scarlet \
+    --env-file "$ENVFILE" -e PORT="$PORT" --label scarlet.release="$APP" \
+    ${VOLARGS[@]+"${VOLARGS[@]}"} --entrypoint /bin/sh "$IMAGE:$SHA" -c "$RELEASE" 2>&1 | sed 's/^/   /'; then
+    echo "!! Release command failed, so nothing was deployed; the current version keeps serving." >&2
+    exit 1
+  fi
 fi
 
 OLD="$(docker ps -aq --filter "label=scarlet.app=$APP" --filter "label=scarlet.env=$ENV_NAME")"
@@ -86,7 +116,7 @@ if ! docker run -d --name "$NEW" --network scarlet --restart unless-stopped \
   --label scarlet.app="$APP" --label scarlet.env="$ENV_NAME" --label scarlet.sha="$SHA" \
   --label scarlet.domain="$DOMAIN" --label scarlet.host_port="$HOST_PORT" --label scarlet.local_port="$LOCAL_PORT" \
   --label scarlet.deployed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --label scarlet.deployed_by="$ACTOR" --label scarlet.message="$MESSAGE" \
-  ${PUBLISH[@]+"${PUBLISH[@]}"} "$IMAGE:$SHA" >/dev/null; then
+  ${VOLARGS[@]+"${VOLARGS[@]}"} ${PUBLISH[@]+"${PUBLISH[@]}"} "$IMAGE:$SHA" >/dev/null; then
   docker rm -f "$NEW" >/dev/null 2>&1 || true
   restore_old
   echo "!! docker run failed" >&2
@@ -123,17 +153,21 @@ done
 if [ -z "$healthy" ]; then abort "Health check failed after 60s: GET $HEALTH on port $PORT"; fi
 
 if [ -n "$DOMAIN" ]; then
-  SITE="$ROOT/caddy/sites/$APP.$ENV_NAME.caddy"  # app names have no dots, so this is unambiguous
-  if [ -f "$SITE" ]; then cp "$SITE" "$SITE.bak"; fi
-  printf '# Managed by scarlet: %s/%s\n%s {\n\treverse_proxy %s\n}\n' "$APP" "$ENV_NAME" "$DOMAIN" "$UPSTREAM" > "$SITE"
-  chmod 644 "$SITE"
-  step "Switching $DOMAIN to new container"
-  if ! out="$(caddy_reload)"; then
-    if [ -f "$SITE.bak" ]; then mv "$SITE.bak" "$SITE"; else rm -f "$SITE"; fi
+  mkdir -p "$ROUTES"
+  if [ -f "$ROUTE_FILE" ]; then cp "$ROUTE_FILE" "$ROUTE_FILE.bak"; fi
+  printf '%s\t%s\t%s\t%s\n' "$DOMAIN" "${ROUTE_PATH:-/}" "${STRIP_PATH:-0}" "$UPSTREAM" > "$ROUTE_FILE"
+  step "Switching $DOMAIN${ROUTE_PATH} to new container"
+  if ! out="$(routes_apply)"; then
+    if [ -f "$ROUTE_FILE.bak" ]; then mv "$ROUTE_FILE.bak" "$ROUTE_FILE"; else rm -f "$ROUTE_FILE"; fi
+    routes_sync || true
     echo "$out" | tail -5 | sed 's/^/   /' >&2
     abort "Caddy rejected the new config, so it kept serving the old one"
   fi
-  rm -f "$SITE.bak"
+  rm -f "$ROUTE_FILE.bak"
+elif [ -f "$ROUTE_FILE" ] || [ -f "$SITES/$ROUTE_KEY.caddy" ]; then
+  # This environment moved from a domain to a host port: drop its old route.
+  rm -f "$ROUTE_FILE" "$SITES/$ROUTE_KEY.caddy"
+  routes_apply >/dev/null || echo "!! Caddy reload failed; the old route stays live until the next reload" >&2
 fi
 
 if [ -n "$OLD" ]; then

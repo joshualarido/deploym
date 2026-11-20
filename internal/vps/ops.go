@@ -193,16 +193,20 @@ func Deploy(ctx context.Context, app *config.App, d DeployRequest, w io.Writer) 
 		return err
 	}
 	vars := map[string]string{
-		"APP":       app.Name,
-		"ENV_NAME":  d.Env,
-		"IMAGE":     app.Image,
-		"SHA":       d.SHA,
-		"PORT":      strconv.Itoa(app.Port),
-		"DOMAIN":    e.Domain,
-		"HOST_PORT": "",
-		"HEALTH":    app.Healthcheck,
-		"ACTOR":     oneLine(d.Actor, 40),
-		"MESSAGE":   oneLine(d.Message, 100),
+		"APP":        app.Name,
+		"ENV_NAME":   d.Env,
+		"IMAGE":      app.Image,
+		"SHA":        d.SHA,
+		"PORT":       strconv.Itoa(app.Port),
+		"DOMAIN":     e.Domain,
+		"ROUTE_PATH": e.Path,
+		"STRIP_PATH": b01(e.StripPath),
+		"VOLUMES":    strings.Join(app.Volumes, "\n"),
+		"RELEASE":    app.Release,
+		"HOST_PORT":  "",
+		"HEALTH":     app.Healthcheck,
+		"ACTOR":      oneLine(d.Actor, 40),
+		"MESSAGE":    oneLine(d.Message, 100),
 	}
 	if vars["ACTOR"] == "" {
 		vars["ACTOR"] = "unknown"

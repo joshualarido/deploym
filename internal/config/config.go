@@ -75,6 +75,12 @@ func ParseServer(s string) (Server, error) {
 type Environment struct {
 	// Domain routed through Caddy (automatic HTTPS). Enables zero-downtime deploys.
 	Domain string `yaml:"domain,omitempty"`
+	// Path, when set, routes only Domain/Path/* to this app (e.g. "/api"), so
+	// several apps can share one domain. Empty means the whole domain.
+	Path string `yaml:"path,omitempty"`
+	// StripPath removes Path before forwarding, so the app sees /users
+	// instead of /api/users.
+	StripPath bool `yaml:"strip_path,omitempty"`
 	// HostPort publishes the container directly on the VPS when no domain is set.
 	HostPort int `yaml:"host_port,omitempty"`
 }
@@ -82,21 +88,54 @@ type Environment struct {
 // URL is where the environment is reachable.
 func (e Environment) URL(host string) string {
 	if e.Domain != "" {
-		return "https://" + e.Domain
+		return "https://" + e.Domain + e.Path
 	}
 	return fmt.Sprintf("http://%s:%d", host, e.HostPort)
 }
 
+// Volume is a named Docker volume mounted into the app's containers. Each
+// environment gets its own copy, so staging never touches production data.
+type Volume struct {
+	Name string
+	Path string
+}
+
+// ParseVolume parses "name:/path/in/container".
+func ParseVolume(s string) (Volume, error) {
+	n, p, ok := strings.Cut(strings.TrimSpace(s), ":")
+	v := Volume{Name: n, Path: p}
+	if !ok || !ValidName(n) {
+		return v, fmt.Errorf("volume %q must look like name:/path (lowercase name, absolute path)", s)
+	}
+	if !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ": \t\n") || p == "/" {
+		return v, fmt.Errorf("volume %q: the path must be an absolute directory inside the container", s)
+	}
+	return v, nil
+}
+
+func (v Volume) String() string { return v.Name + ":" + v.Path }
+
+var pathRe = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+$`)
+
+// ValidPath reports whether p can be a route prefix like /api or /v1/admin.
+func ValidPath(p string) bool { return pathRe.MatchString(p) }
+
 type App struct {
-	Name         string                 `yaml:"app"`
-	Repo         string                 `yaml:"repo"`
-	Branch       string                 `yaml:"branch"`
-	Image        string                 `yaml:"image"`
-	Dockerfile   string                 `yaml:"dockerfile"`
-	Context      string                 `yaml:"context"`
-	Platform     string                 `yaml:"platform,omitempty"`
-	Port         int                    `yaml:"port"`
-	Healthcheck  string                 `yaml:"healthcheck"`
+	Name        string `yaml:"app"`
+	Repo        string `yaml:"repo"`
+	Branch      string `yaml:"branch"`
+	Image       string `yaml:"image"`
+	Dockerfile  string `yaml:"dockerfile"`
+	Context     string `yaml:"context"`
+	Platform    string `yaml:"platform,omitempty"`
+	Port        int    `yaml:"port"`
+	Healthcheck string `yaml:"healthcheck"`
+	// Volumes are mounted into every container of the app, as name:/path.
+	Volumes []string `yaml:"volumes,omitempty"`
+	// Release runs once per deploy in a one-off container of the new image
+	// (same env file and volumes), before it receives traffic. A failure
+	// aborts the deploy. Typical use: database migrations.
+	Release      string                 `yaml:"release,omitempty"`
 	Retention    int                    `yaml:"retention"`
 	Environments map[string]Environment `yaml:"environments"`
 
@@ -150,6 +189,20 @@ func (a *App) Validate() error {
 	case len(a.Environments) == 0:
 		return errors.New("at least one environment is required")
 	}
+	if strings.ContainsAny(a.Release, "\n\r") {
+		return errors.New("release must be a single line (chain commands with &&)")
+	}
+	seen := map[string]bool{}
+	for _, raw := range a.Volumes {
+		v, err := ParseVolume(raw)
+		if err != nil {
+			return err
+		}
+		if seen[v.Name] {
+			return fmt.Errorf("volume name %q is used twice", v.Name)
+		}
+		seen[v.Name] = true
+	}
 	for n, e := range a.Environments {
 		if !ValidName(n) {
 			return fmt.Errorf("environment name %q is invalid", n)
@@ -157,8 +210,25 @@ func (a *App) Validate() error {
 		if e.Domain == "" && e.HostPort == 0 {
 			return fmt.Errorf("environment %q needs a domain or a host_port", n)
 		}
+		if e.Path != "" && e.Domain == "" {
+			return fmt.Errorf("environment %q has a path but no domain", n)
+		}
+		if e.Path != "" && !ValidPath(e.Path) {
+			return fmt.Errorf("environment %q: path %q must look like /api (no trailing slash)", n, e.Path)
+		}
 	}
 	return nil
+}
+
+// ParsedVolumes returns the app's volumes. Call Validate first.
+func (a *App) ParsedVolumes() []Volume {
+	vs := make([]Volume, 0, len(a.Volumes))
+	for _, raw := range a.Volumes {
+		if v, err := ParseVolume(raw); err == nil {
+			vs = append(vs, v)
+		}
+	}
+	return vs
 }
 
 func (a *App) ApplyDefaults() {
