@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -72,7 +73,7 @@ Inside a repo set up with scarlet, the name can be left out.`,
 			RunE:  func(*cobra.Command, []string) error { return initflow.Run() },
 		},
 		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(),
-		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(), doctorCmd(), checkCmd(),
+		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(), doctorCmd(), checkCmd(), skillCmd(),
 	)
 	update.Cleanup()
 
@@ -588,6 +589,13 @@ func updateCmd() *cobra.Command {
 				return nil
 			}
 			fmt.Println(sOK.Render("✓ ") + "Updated " + res.From + " → " + res.To)
+			// The new binary carries the new skill; let it refresh the
+			// installed copy (no-op when the skill was never installed).
+			if exe, err := os.Executable(); err == nil {
+				if out, err := exec.Command(exe, "skill", "refresh").CombinedOutput(); err == nil && len(out) > 0 {
+					fmt.Print(string(out))
+				}
+			}
 			return nil
 		},
 	}
