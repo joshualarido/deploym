@@ -290,7 +290,14 @@ func (m Model) View() string {
 
 func (m Model) viewServers() string {
 	var b strings.Builder
-	b.WriteString(sTitle.Render("scarlet") + sDim.Render(" › servers") + "\n\n")
+	side := m.bannerSide()
+	bw, bh := bannerSize(side)
+	// art + blank + one line per server + blank + help
+	if m.width >= bw && m.height >= bh+len(m.servers)+3 {
+		b.WriteString(banner(side) + "\n")
+	} else {
+		b.WriteString(sTitle.Render("scarlet") + sDim.Render(" › servers") + "\n\n")
+	}
 	for i, s := range m.servers {
 		cur := "  "
 		name := pad(s.Name, 16)
@@ -321,6 +328,35 @@ func (m Model) viewServers() string {
 	return b.String()
 }
 
+// bannerSide is the text beside the banner art: name, tagline, live totals.
+func (m Model) bannerSide() []string {
+	apps, running, loaded := 0, 0, 0
+	for _, st := range m.states {
+		if st.Err != nil || st.Overview == nil {
+			continue
+		}
+		loaded++
+		apps += len(st.Overview.Apps)
+		for _, c := range st.Overview.Containers {
+			if c.Running() {
+				running++
+			}
+		}
+	}
+	stats := plural(len(m.servers), "server")
+	if loaded > 0 {
+		stats += " · " + plural(apps, "app") + fmt.Sprintf(" · %d running", running)
+	}
+	if loaded < len(m.servers) && len(m.states) < len(m.servers) {
+		stats += " " + m.spin.View()
+	}
+	return []string{
+		sTitle.Render("scarlet"),
+		sDim.Render("build every commit, deploy any of them"),
+		sDim.Render(stats),
+	}
+}
+
 func plural(n int, word string) string {
 	if n == 1 {
 		return "1 " + word
@@ -328,7 +364,7 @@ func plural(n int, word string) string {
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
-func (m Model) viewApps() string {
+func (m Model) appsBody() string {
 	var b strings.Builder
 	s := m.servers[m.srv]
 	b.WriteString(sTitle.Render("scarlet") + sDim.Render(" › ") + sSel.Render(s.Name) + sDim.Render("  "+s.Server.String()))
@@ -432,4 +468,19 @@ func truncateStyled(s string, n int) string {
 		return s
 	}
 	return lipgloss.NewStyle().MaxWidth(n).Render(s)
+}
+
+// viewApps adds the banner on top when the apps screen is the home screen
+// (only one server, so the servers list is skipped) and there's room for it.
+func (m Model) viewApps() string {
+	body := m.appsBody()
+	if len(m.servers) != 1 {
+		return body
+	}
+	side := m.bannerSide()
+	bw, bh := bannerSize(side)
+	if m.width >= bw && m.height >= bh+1+strings.Count(body, "\n")+1 {
+		return banner(side) + "\n" + body
+	}
+	return body
 }

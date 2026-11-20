@@ -125,3 +125,38 @@ func TestAutoRouteToRepoApp(t *testing.T) {
 		t.Fatalf("should jump to the cwd repo's app")
 	}
 }
+
+func TestServersBanner(t *testing.T) {
+	m := fixture()
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = nm.(Model)
+	v := m.View()
+	if !strings.Contains(v, "⣿") || !strings.Contains(v, "build every commit") {
+		t.Fatalf("tall terminal should show the banner:\n%s", v)
+	}
+	for i, line := range strings.Split(v, "\n") {
+		if w := lipgloss.Width(line); w > 120 {
+			t.Errorf("line %d is %d wide", i, w)
+		}
+	}
+	if os.Getenv("SHOW") != "" {
+		fmt.Println(v)
+	}
+	// short terminal falls back to the one-line header
+	nm, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	if v := nm.(Model).View(); strings.Contains(v, "⣿") {
+		t.Fatalf("short terminal should hide the banner")
+	}
+}
+
+func TestSingleServerBanner(t *testing.T) {
+	f := fixture()
+	m := New(f.servers[:1], "")
+	m.states[0] = f.states[0]
+	m.loading = map[int]bool{}
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 45})
+	v := nm.(Model).View()
+	if !strings.Contains(v, "⣿") || !strings.Contains(v, "cliproxyapi") {
+		t.Fatalf("single-server home should show banner above apps:\n%s", v)
+	}
+}
