@@ -75,7 +75,13 @@ func (e *ExitError) Error() string {
 	return msg
 }
 
+// errNoSSH replaces exec's bare "executable file not found" when there's no ssh client.
+var errNoSSH = errors.New("no `ssh` client found on PATH. On Windows, install it under Settings → System → Optional features → OpenSSH Client")
+
 func wrapErr(err error, stderr string) error {
+	if errors.Is(err, exec.ErrNotFound) {
+		return errNoSSH
+	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		return &ExitError{Code: ee.ExitCode(), Stderr: stderr}

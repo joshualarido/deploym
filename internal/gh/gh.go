@@ -234,7 +234,8 @@ func Actor() string {
 			return
 		}
 		if u, err := user.Current(); err == nil {
-			actor = u.Username
+			// Windows reports DOMAIN\user; keep just the user.
+			actor = u.Username[strings.LastIndex(u.Username, `\`)+1:]
 		}
 	})
 	return actor

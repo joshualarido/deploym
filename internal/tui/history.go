@@ -426,11 +426,17 @@ func openURL(u string) {
 	if u == "" {
 		return
 	}
-	cmd := "xdg-open"
-	if runtime.GOOS == "darwin" {
-		cmd = "open"
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		// Not `cmd /c start`: cmd.exe treats & in the URL as a command separator.
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
 	}
-	_ = exec.Command(cmd, u).Start()
+	_ = cmd.Start()
 }
 
 // ---- view ----
