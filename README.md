@@ -62,12 +62,25 @@ Commands that act on an app take its name first. Inside a set-up repo you can le
 
 `-s <server>` limits any command to one server, if two servers have an app with the same name. Production deploys ask for confirmation; pass `-y` to skip it.
 
+## Reverse proxy
+
+Setup detects what the server already runs and works with it:
+
+| Server has | scarlet does |
+|---|---|
+| Caddy as a system service | Adds one line, `import /opt/scarlet/caddy/sites/*.caddy`, to its Caddyfile, after asking. It backs the file up first and validates before reloading. App containers listen only on `127.0.0.1:<20000-29999>`. Deploys reload Caddy as the SSH user through Caddy's admin API, so no sudo is needed. |
+| Nothing on 80/443 | Runs its own Caddy container, `scarlet-caddy`, and routes to container names |
+| Something else on 80/443 (nginx, a Caddy container it didn't create) | Leaves it alone. Environments use host ports |
+
+Caddy applies a new config all-or-nothing. If a route is ever rejected, the deploy aborts and every site keeps serving. Run `scarlet server setup <server>` to re-detect, for example after installing Caddy.
+
 ## On the server
 
 ```
 /opt/scarlet/
-  caddy/Caddyfile                imports sites/*.caddy
+  proxy.conf                     which reverse proxy mode this server uses
   caddy/sites/<app>.<env>.caddy  one route per app/environment
+  caddy/Caddyfile                only in scarlet-caddy mode
   apps/<app>/app.yaml            the app's config (written by `scarlet init`)
   apps/<app>/<env>.env           chmod 600, passed with --env-file
   apps/<app>/history.log         every deploy: time, env, commit, who, message

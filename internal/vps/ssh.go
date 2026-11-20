@@ -4,8 +4,8 @@ package vps
 
 import (
 	"bytes"
-	"encoding/base64"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -112,7 +112,10 @@ func Stream(ctx context.Context, s config.Server, script string, w io.Writer) er
 
 // Interactive uploads script to a temp file and runs it with a TTY attached
 // to the user's terminal (needed for sudo prompts and `logs -f`).
-func Interactive(s config.Server, script string) error {
+func Interactive(s config.Server, script string) error { return interactive(s, script) }
+
+// interactive is swappable so tests can run setup without a TTY.
+var interactive = func(s config.Server, script string) error {
 	tmp := fmt.Sprintf("/tmp/scarlet-%d.sh", os.Getpid())
 	if err := Upload(context.Background(), s, tmp, []byte(script), 0o700); err != nil {
 		return err

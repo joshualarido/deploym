@@ -540,10 +540,9 @@ func serverCmd() *cobra.Command {
 		},
 	}
 
-	var email string
 	setup := &cobra.Command{
 		Use:   "setup [nickname|user@host]",
-		Short: "Install/repair Docker, Caddy and scarlet's directories on a server",
+		Short: "Install/repair Docker and scarlet's directories, and (re)detect the reverse proxy",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			flag := serverFlag
@@ -557,10 +556,11 @@ func serverCmd() *cobra.Command {
 			if len(servers) != 1 {
 				return errors.New("several known servers; pass one: scarlet server setup <nickname>")
 			}
-			return vps.Setup(servers[0].Server, email)
+			c, cancel := ctx()
+			defer cancel()
+			return initflow.SetupServer(c, servers[0].Server)
 		},
 	}
-	setup.Flags().StringVar(&email, "email", "", "email for Let's Encrypt")
 
 	c.AddCommand(add, list, rm, setup)
 	return c

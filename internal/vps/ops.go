@@ -31,6 +31,15 @@ var (
 	appsScript string
 	//go:embed scripts/remove.sh
 	removeScript string
+	//go:embed scripts/lib.sh
+	libScript string
+)
+
+// Proxy modes (see scripts/lib.sh).
+const (
+	ProxyScarlet = "scarlet" // Caddy container installed by scarlet
+	ProxySystem  = "system"  // the server's own Caddy service
+	ProxyNone    = "none"    // no reverse proxy, host ports only
 )
 
 // ErrImageMissing means the registry has no image for the requested commit.
@@ -60,9 +69,20 @@ func Check(ctx context.Context, s config.Server) (Facts, error) {
 	return f, nil
 }
 
+type SetupOpts struct {
+	Proxy     string // ProxyScarlet, ProxySystem or ProxyNone
+	Caddyfile string // for ProxySystem
+	Email     string // Let's Encrypt contact, for ProxyScarlet
+}
+
 // Setup bootstraps the server interactively (may prompt for sudo).
-func Setup(s config.Server, acmeEmail string) error {
-	return Interactive(s, buildScript(map[string]string{"ACME_EMAIL": acmeEmail}, setupScript))
+func Setup(s config.Server, o SetupOpts) error {
+	if o.Caddyfile == "" {
+		o.Caddyfile = "/etc/caddy/Caddyfile"
+	}
+	return Interactive(s, buildScript(map[string]string{
+		"ACME_EMAIL": o.Email, "PROXY_MODE": o.Proxy, "CADDYFILE": o.Caddyfile,
+	}, setupScript))
 }
 
 // RegistryLogin stores GHCR pull credentials on the server.
@@ -88,7 +108,7 @@ func SaveApp(ctx context.Context, app *config.App) error {
 
 // RemoveApp deletes everything scarlet has for app on its server.
 func RemoveApp(ctx context.Context, app *config.App, w io.Writer) error {
-	return Stream(ctx, app.Server, buildScript(map[string]string{"APP": app.Name, "IMAGE": app.Image}, removeScript), w)
+	return Stream(ctx, app.Server, buildScript(map[string]string{"APP": app.Name, "IMAGE": app.Image}, libScript+removeScript), w)
 }
 
 // Overview is everything on one server: app configs plus containers.
@@ -97,6 +117,7 @@ type Overview struct {
 	Containers []Container
 	Others     []Other
 	NotSetUp   bool
+	Proxy      string // proxy mode, empty if not configured yet
 	BadConfigs []string
 }
 
@@ -133,6 +154,8 @@ func LoadOverview(ctx context.Context, name string, s config.Server, o OverviewO
 		switch {
 		case line == "@@NOSETUP":
 			ov.NotSetUp = true
+		case strings.HasPrefix(line, "@@PROXY ") && cur == nil:
+			ov.Proxy = strings.TrimPrefix(line, "@@PROXY ")
 		case line == "@@APP":
 			cur = &strings.Builder{}
 		case line == "@@END" && cur != nil:
@@ -187,7 +210,7 @@ func Deploy(ctx context.Context, app *config.App, d DeployRequest, w io.Writer) 
 	if e.Domain == "" && e.HostPort != 0 {
 		vars["HOST_PORT"] = strconv.Itoa(e.HostPort)
 	}
-	err = Stream(ctx, app.Server, buildScript(vars, deployScript), w)
+	err = Stream(ctx, app.Server, buildScript(vars, libScript+deployScript), w)
 	var ee *ExitError
 	if errors.As(err, &ee) {
 		switch ee.Code {

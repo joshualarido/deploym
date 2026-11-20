@@ -332,6 +332,16 @@ func (m Model) viewApps() string {
 	var b strings.Builder
 	s := m.servers[m.srv]
 	b.WriteString(sTitle.Render("scarlet") + sDim.Render(" › ") + sSel.Render(s.Name) + sDim.Render("  "+s.Server.String()))
+	if st, ok := m.states[m.srv]; ok && st.Overview != nil {
+		switch st.Overview.Proxy {
+		case vps.ProxySystem:
+			b.WriteString(sDim.Render(" · server's Caddy"))
+		case vps.ProxyScarlet:
+			b.WriteString(sDim.Render(" · scarlet Caddy"))
+		case vps.ProxyNone:
+			b.WriteString(sDim.Render(" · no proxy (host ports)"))
+		}
+	}
 	if m.loading[m.srv] {
 		b.WriteString("  " + m.spin.View())
 	}

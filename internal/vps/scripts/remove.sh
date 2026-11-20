@@ -8,7 +8,7 @@ fi
 if ls "$ROOT/caddy/sites/$APP."*.caddy >/dev/null 2>&1; then
   echo "==> Removing Caddy routes"
   rm -f "$ROOT/caddy/sites/$APP."*.caddy
-  docker exec scarlet-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || true
+  caddy_reload >/dev/null || echo "!! Caddy reload failed; the old routes stay live until the next reload" >&2
 fi
 echo "==> Removing $ROOT/apps/$APP"
 rm -rf "$ROOT/apps/$APP"

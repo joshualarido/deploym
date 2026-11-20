@@ -151,7 +151,8 @@ func Run() error {
 	if existing != nil {
 		prevEnvs = existing.Environments
 	}
-	envs, err := askEnvironments(name, facts.OK("caddy"), prevEnvs)
+	proxied := facts["proxy"] == vps.ProxySystem || facts["proxy"] == vps.ProxyScarlet
+	envs, err := askEnvironments(name, proxied, prevEnvs)
 	if err != nil {
 		return err
 	}
@@ -208,23 +209,9 @@ func ensureServerReady(ctx context.Context, server config.Server) (vps.Facts, er
 	if err != nil {
 		return nil, err
 	}
-	if !facts.OK("setup") || !facts.OK("docker") {
-		doSetup := true
-		email := ""
-		err := huh.NewForm(huh.NewGroup(
-			huh.NewConfirm().Title("Prepare this server for scarlet?").
-				Description("Installs Docker if missing, creates /opt/scarlet and starts Caddy on ports 80/443 for automatic HTTPS. May ask for your sudo password.").
-				Value(&doSetup),
-			huh.NewInput().Title("Email for Let's Encrypt (optional)").Value(&email),
-		)).Run()
-		if err != nil {
+	if needsSetup(facts) {
+		if err := runSetup(server, facts); err != nil {
 			return nil, err
-		}
-		if !doSetup {
-			return nil, errors.New("server setup is required; re-run when ready")
-		}
-		if err := vps.Setup(server, strings.TrimSpace(email)); err != nil {
-			return nil, fmt.Errorf("server setup failed: %w", err)
 		}
 		if facts, err = vps.Check(ctx, server); err != nil {
 			return nil, err
@@ -233,11 +220,108 @@ func ensureServerReady(ctx context.Context, server config.Server) (vps.Facts, er
 	if facts["docker"] != "ok" {
 		return nil, fmt.Errorf("%s can't run docker without sudo. If you were just added to the docker group, re-run to pick it up", server.User)
 	}
-	ok("Server ready (%s)", facts["arch"])
-	if !facts.OK("caddy") {
-		warn("Caddy isn't running, so domains won't work. Use host ports, or free ports 80/443 and run `scarlet server setup`.")
-	}
+	ok("Server ready (%s) · %s", facts["arch"], describeProxy(facts))
 	return facts, nil
+}
+
+func needsSetup(f vps.Facts) bool {
+	switch {
+	case !f.OK("setup"), !f.OK("docker"), f["proxy"] == "":
+		return true
+	case f["proxy"] == vps.ProxySystem:
+		return f["system_caddy"] != "active" || !f.OK("caddy_import")
+	case f["proxy"] == vps.ProxyScarlet:
+		return !f.OK("caddy")
+	}
+	return false
+}
+
+func describeProxy(f vps.Facts) string {
+	switch f["proxy"] {
+	case vps.ProxySystem:
+		return fmt.Sprintf("routing through the server's Caddy %s (%s)", f["caddy_version"], f["caddyfile"])
+	case vps.ProxyScarlet:
+		return "routing through scarlet's Caddy container"
+	}
+	return "no reverse proxy (host ports only)"
+}
+
+// chooseProxy picks how domains get routed on this server, asking when it
+// would change something the user already runs.
+func chooseProxy(f vps.Facts) (vps.SetupOpts, error) {
+	switch {
+	case f["system_caddy"] == "active":
+		cf := f["caddyfile"]
+		use := true
+		desc := fmt.Sprintf("Found Caddy %s running as a system service. scarlet will append one line to %s:\n\n"+
+			"    import %s/caddy/sites/*.caddy\n\n"+
+			"Your existing sites aren't touched. The file is backed up to %s.bak-scarlet and validated before "+
+			"Caddy reloads; if validation fails the original is restored. Needs your sudo password once.",
+			f["caddy_version"], cf, vps.Root, cf)
+		if err := huh.NewConfirm().Title("Use the Caddy already running on this server?").Description(desc).
+			Affirmative("Yes, add the import").Negative("No").Value(&use).Run(); err != nil {
+			return vps.SetupOpts{}, err
+		}
+		if !use {
+			warn("OK, no reverse proxy: environments will need a host port.")
+			return vps.SetupOpts{Proxy: vps.ProxyNone}, nil
+		}
+		return vps.SetupOpts{Proxy: vps.ProxySystem, Caddyfile: cf}, nil
+
+	case f.OK("caddy"):
+		return vps.SetupOpts{Proxy: vps.ProxyScarlet}, nil
+
+	case f["docker_caddy"] != "":
+		warn("Found Caddy running in Docker (container %q). scarlet can't plug into a Caddy container it didn't create, "+
+			"so domains are off on this server for now; host ports still work.", f["docker_caddy"])
+		return vps.SetupOpts{Proxy: vps.ProxyNone}, nil
+
+	case f["ports_busy"] == "1":
+		warn("Ports 80/443 are used by something other than Caddy (nginx? apache?), so scarlet won't install its own. " +
+			"Domains are off on this server for now; host ports still work.")
+		return vps.SetupOpts{Proxy: vps.ProxyNone}, nil
+	}
+
+	install := true
+	email := ""
+	err := huh.NewForm(huh.NewGroup(
+		huh.NewConfirm().Title("Install Caddy for domains + automatic HTTPS?").
+			Description("No web server is running on ports 80/443. scarlet can run Caddy in a Docker container to route your domains.").
+			Value(&install),
+		huh.NewInput().Title("Email for Let's Encrypt (optional)").Value(&email),
+	)).Run()
+	if err != nil {
+		return vps.SetupOpts{}, err
+	}
+	if !install {
+		return vps.SetupOpts{Proxy: vps.ProxyNone}, nil
+	}
+	return vps.SetupOpts{Proxy: vps.ProxyScarlet, Email: strings.TrimSpace(email)}, nil
+}
+
+func runSetup(server config.Server, f vps.Facts) error {
+	if !f.OK("docker") || !f.OK("setup") {
+		what := "creates /opt/scarlet and a docker network"
+		if f["docker"] == "missing" {
+			what = "installs Docker, " + what
+		}
+		doSetup := true
+		if err := huh.NewConfirm().Title("Prepare this server for scarlet?").
+			Description("This " + what + ". May ask for your sudo password.").Value(&doSetup).Run(); err != nil {
+			return err
+		}
+		if !doSetup {
+			return errors.New("server setup is required; re-run when ready")
+		}
+	}
+	opts, err := chooseProxy(f)
+	if err != nil {
+		return err
+	}
+	if err := vps.Setup(server, opts); err != nil {
+		return fmt.Errorf("server setup failed: %w", err)
+	}
+	return nil
 }
 
 // EnsureServer is used by `scarlet server add` to check/bootstrap a server.
@@ -248,6 +332,26 @@ func EnsureServer(ctx context.Context, server config.Server) error {
 	ok("SSH works")
 	_, err := ensureServerReady(ctx, server)
 	return err
+}
+
+// SetupServer re-runs setup and proxy detection (`scarlet server setup`).
+func SetupServer(ctx context.Context, server config.Server) error {
+	if err := vps.Ping(ctx, server); err != nil {
+		return fmt.Errorf("can't SSH in non-interactively (%v)", err)
+	}
+	f, err := vps.Check(ctx, server)
+	if err != nil {
+		return err
+	}
+	delete(f, "proxy") // re-detect
+	if err := runSetup(server, f); err != nil {
+		return err
+	}
+	if f, err = vps.Check(ctx, server); err != nil {
+		return err
+	}
+	ok("Server ready · %s", describeProxy(f))
+	return nil
 }
 
 func askServer() (config.Server, string, error) {

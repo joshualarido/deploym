@@ -39,7 +39,7 @@ func cleanup() {
 	for _, id := range strings.Fields(string(out)) {
 		quiet("docker", "rm", "-f", id)
 	}
-	quiet("docker", "rm", "-f", "scarlet-caddy", "scarlet-e2e-registry")
+	quiet("docker", "rm", "-f", "scarlet-caddy", "scarlet-e2e-registry", "scarlet-e2e-host")
 	quiet("docker", "network", "rm", "scarlet")
 	for _, tag := range []string{"v1", "v2", "bad"} {
 		quiet("docker", "rmi", "-f", reg+":"+tag+strings.Repeat("0", 38))
