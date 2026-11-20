@@ -1,68 +1,88 @@
 # scarlet
 
-Build every commit, deploy any of them to your VPS.
+Build every commit, deploy any of them to your servers.
 
 - **CI**: GitHub Actions builds a Docker image for every push to `main`, tags it with the commit SHA and pushes it to GHCR. Only the newest 20 images are kept.
-- **CD**: `scarlet` points staging or production at any commit. Deploying pulls that exact image on the VPS, health-checks it, switches traffic, and removes the old container. Nothing gets rebuilt, so promoting and rolling back take seconds.
-- **Several apps per server**: Caddy routes each domain with automatic HTTPS, and `scarlet apps` shows everything running.
+- **CD**: `scarlet` points staging or production at any commit. Deploying pulls that exact image, health-checks it, switches traffic with no downtime, and removes the old container. Nothing gets rebuilt, so promoting and rolling back take seconds.
+- **Team + multiple servers**: each app's config lives on its server, so anyone with SSH access sees the same thing. Deploys are attributed to their GitHub user and locked per environment.
 
-## Requirements
+## Install
 
-- Your machine: Go 1.22+, `git`, the [GitHub CLI](https://cli.github.com) (`gh auth login`), and key-based `ssh` to the server.
-- Server: any Linux VPS. `scarlet init` installs Docker and Caddy if they're missing.
-- Repo: a `Dockerfile` at the root.
+Requirements: Go 1.22+, `git`, the [GitHub CLI](https://cli.github.com) (`gh auth login`), and key-based `ssh` to your servers.
 
 ```sh
-go install .        # or: go build -o bin/scarlet .
+go install .                                          # puts `scarlet` in ~/go/bin
+echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc   # once, if ~/go/bin isn't on your PATH
 ```
 
-## Usage
+## Getting started
+
+**Set up a project.** Run this inside the project's repo. It needs a `Dockerfile` at the root.
 
 ```sh
-cd your-app
-scarlet init        # asks a few questions, writes scarlet.yaml + .github/workflows/scarlet.yml,
-                    # prepares the VPS, then commits and pushes so the first build starts
-scarlet             # dashboard: main's history with build status and env markers
+cd my-app
+scarlet init
 ```
 
-Dashboard keys: `s` deploy to staging · `p` deploy to production · `P` promote staging → production · `R` redeploy · `b` rebuild an expired commit · `a` all apps on the server · `o`/`O` open the commit/run · `r` refresh · `q` quit
+It asks which server to use (and prepares it if needed). Then it asks for the app name, port, health check, staging/production domains and optional `.env` files. It saves the config on the server, writes `.github/workflows/scarlet.yml`, and offers to commit and push it, which starts the first build. Re-running `init` updates the existing app.
 
-Non-interactive commands:
+**A teammate joining** runs, once per server:
+
+```sh
+scarlet server add deploy@1.2.3.4 --name prod-1
+```
+
+**Daily use** works from any directory:
+
+```sh
+scarlet
+```
+
+The dashboard goes servers → apps → commit history. The server screen is skipped when you only have one. If you run it inside a set-up repo, it opens that app directly.
+
+- **Apps screen**: shows, for each app, what's on staging and production: the commit message, how long ago, how far behind main it is, who deployed it, and memory. `o` toggles containers scarlet doesn't manage.
+- **History screen**: `s` deploy to staging · `p` deploy to production · `P` promote staging → production · `R` redeploy · `l` follow logs · `b` rebuild an expired commit · `o`/`O` open the commit/run · `esc` back
+
+## Commands
+
+Commands that act on an app take its name first. Inside a set-up repo you can leave it out.
 
 | Command | What it does |
 |---|---|
-| `scarlet apps [-a] [-s server]` | Everything running on your server(s), with CPU and memory |
-| `scarlet status` | This app's environments plus recent deploys |
-| `scarlet deploy <env> [commit]` | Deploy a commit (default: the newest successful build) |
-| `scarlet promote` | Deploy staging's commit to production |
-| `scarlet redeploy <env>` | Recreate the container, e.g. after `env push` |
-| `scarlet rollback <env>` | Go back to the previously deployed commit |
-| `scarlet logs <env> [-f] [-n 100]` | Container logs |
-| `scarlet env push <env> <file>` / `env pull <env>` | Env vars, stored on the server and never in git |
-| `scarlet server setup [server]` / `server list` | Bootstrap or repair a server |
+| `scarlet apps [-a]` | Every app on every server (`-a` also lists containers scarlet doesn't manage) |
+| `scarlet status [app]` | What's deployed, plus recent deploys |
+| `scarlet deploy [app] <env> [commit]` | Deploy a commit (default: the newest successful build) |
+| `scarlet promote [app]` | Deploy staging's commit to production |
+| `scarlet redeploy [app] <env>` | Recreate the container, e.g. after `env push` |
+| `scarlet rollback [app] <env>` | Go back to the previously deployed commit |
+| `scarlet logs [app] <env> [-f]` | Container logs |
+| `scarlet env push [app] <env> <file>` / `env pull` | Env vars, stored on the server and never in git |
+| `scarlet remove <app>` | Delete an app from its server |
+| `scarlet server add/list/remove/setup` | Manage servers |
 
-Production deploys ask for confirmation. Pass `-y` to skip it in scripts.
+`-s <server>` limits any command to one server, if two servers have an app with the same name. Production deploys ask for confirmation; pass `-y` to skip it.
 
-## How it works on the server
+## On the server
 
 ```
 /opt/scarlet/
-  caddy/Caddyfile            imports sites/*.caddy
-  caddy/sites/<app>-<env>.caddy
-  apps/<app>/<env>.env       chmod 600, passed with --env-file
-  apps/<app>/history.log     one line per deploy (used by rollback)
+  caddy/Caddyfile                imports sites/*.caddy
+  caddy/sites/<app>.<env>.caddy  one route per app/environment
+  apps/<app>/app.yaml            the app's config (written by `scarlet init`)
+  apps/<app>/<env>.env           chmod 600, passed with --env-file
+  apps/<app>/history.log         every deploy: time, env, commit, who, message
 ```
 
-Containers are named `scarlet-<app>-<env>-<timestamp>` and labelled `scarlet.app`, `scarlet.env` and `scarlet.sha`. The labels are the source of truth for what's deployed. Your app gets `PORT` set, and should listen on it.
+Containers are labelled with the app, environment, commit, message and who deployed them, and the labels are what scarlet reads. Your app gets `PORT` set and should listen on it.
 
 A deploy goes through these steps:
 
-1. Pull `image:sha`.
-2. Start the new container next to the old one.
-3. Wait for the health check (2xx/3xx on `healthcheck`). Abort if the container crashes or the check times out.
-4. Rewrite the Caddy site and reload it gracefully.
+1. Take a per-environment lock, so two people can't deploy the same environment at once.
+2. Pull `image:sha` and start it next to the old container.
+3. Wait for the health check. Abort right away if the container crash-loops.
+4. Switch the Caddy route and reload it gracefully.
 5. Stop the old container.
-6. Prune old images, keeping the 3 newest.
+6. Prune old images.
 
 If any step fails, the old version keeps serving. Environments without a domain use `host_port`, which means a few seconds of downtime per deploy.
 

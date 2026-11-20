@@ -1,5 +1,6 @@
-// Package config handles the per-repo scarlet.yaml and the global list of
-// known servers (~/.config/scarlet/servers.yaml).
+// Package config defines an app's deploy config (stored on the server at
+// /opt/scarlet/apps/<app>/app.yaml) and the per-user list of known servers
+// (~/.config/scarlet/servers.yaml).
 package config
 
 import (
@@ -10,11 +11,10 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
-
-const FileName = "scarlet.yaml"
 
 // Standard environment names. Staging is always listed first.
 const (
@@ -49,11 +49,42 @@ func (s Server) String() string {
 	return s.Target()
 }
 
+// ParseServer parses user@host[:port].
+func ParseServer(s string) (Server, error) {
+	var srv Server
+	if u, h, ok := strings.Cut(s, "@"); ok {
+		srv.User, s = u, h
+	}
+	if h, p, ok := strings.Cut(s, ":"); ok {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return srv, fmt.Errorf("bad port in %q", s)
+		}
+		srv.Port, s = n, h
+	}
+	if srv.Port == 22 {
+		srv.Port = 0
+	}
+	srv.Host = s
+	if srv.Host == "" {
+		return srv, errors.New("missing host")
+	}
+	return srv, nil
+}
+
 type Environment struct {
 	// Domain routed through Caddy (automatic HTTPS). Enables zero-downtime deploys.
 	Domain string `yaml:"domain,omitempty"`
 	// HostPort publishes the container directly on the VPS when no domain is set.
 	HostPort int `yaml:"host_port,omitempty"`
+}
+
+// URL is where the environment is reachable.
+func (e Environment) URL(host string) string {
+	if e.Domain != "" {
+		return "https://" + e.Domain
+	}
+	return fmt.Sprintf("http://%s:%d", host, e.HostPort)
 }
 
 type App struct {
@@ -67,11 +98,11 @@ type App struct {
 	Port         int                    `yaml:"port"`
 	Healthcheck  string                 `yaml:"healthcheck"`
 	Retention    int                    `yaml:"retention"`
-	Server       Server                 `yaml:"server"`
 	Environments map[string]Environment `yaml:"environments"`
 
-	// Dir is the directory containing scarlet.yaml (not serialized).
-	Dir string `yaml:"-"`
+	// Server the app lives on (not serialized: it's wherever app.yaml is).
+	Server     Server `yaml:"-"`
+	ServerName string `yaml:"-"`
 }
 
 // EnvNames returns environment names with staging and production first.
@@ -101,7 +132,7 @@ func (a *App) EnvNames() []string {
 func (a *App) Env(name string) (Environment, error) {
 	e, ok := a.Environments[name]
 	if !ok {
-		return e, fmt.Errorf("unknown environment %q (have: %v)", name, a.EnvNames())
+		return e, fmt.Errorf("%s has no environment %q (has: %s)", a.Name, name, strings.Join(a.EnvNames(), ", "))
 	}
 	return e, nil
 }
@@ -114,8 +145,6 @@ func (a *App) Validate() error {
 		return errors.New("repo is required (owner/name)")
 	case a.Image == "":
 		return errors.New("image is required")
-	case a.Server.Host == "":
-		return errors.New("server.host is required")
 	case a.Port <= 0:
 		return errors.New("port must be the port your container listens on")
 	case len(a.Environments) == 0:
@@ -132,7 +161,7 @@ func (a *App) Validate() error {
 	return nil
 }
 
-func (a *App) applyDefaults() {
+func (a *App) ApplyDefaults() {
 	if a.Branch == "" {
 		a.Branch = "main"
 	}
@@ -147,60 +176,28 @@ func (a *App) applyDefaults() {
 	}
 }
 
-// Find walks up from dir looking for scarlet.yaml.
-func Find(dir string) (string, error) {
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", err
-	}
-	for {
-		p := filepath.Join(dir, FileName)
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", ErrNotFound
-		}
-		dir = parent
-	}
-}
-
-var ErrNotFound = errors.New("no scarlet.yaml found (run `scarlet init` in your repo)")
-
-// LoadApp finds and parses scarlet.yaml starting at the current directory.
-func LoadApp() (*App, error) {
-	p, err := Find(".")
-	if err != nil {
-		return nil, err
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return nil, err
-	}
+// ParseApp decodes an app.yaml.
+func ParseApp(b []byte) (*App, error) {
 	var a App
 	if err := yaml.Unmarshal(b, &a); err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
+		return nil, err
 	}
-	a.applyDefaults()
-	a.Dir = filepath.Dir(p)
-	if err := a.Validate(); err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
-	}
-	return &a, nil
+	a.ApplyDefaults()
+	return &a, a.Validate()
 }
 
-func (a *App) Save(path string) error {
-	a.applyDefaults()
+// Marshal encodes the app as app.yaml.
+func (a *App) Marshal() ([]byte, error) {
+	a.ApplyDefaults()
 	b, err := yaml.Marshal(a)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	header := "# scarlet deploy config. Commit this file.\n# Docs: run `scarlet --help`\n"
-	return os.WriteFile(path, append([]byte(header), b...), 0o644)
+	header := "# Managed by scarlet (`scarlet init` in the repo writes this).\n"
+	return append([]byte(header), b...), nil
 }
 
-// ---- global known servers ----
+// ---- per-user known servers ----
 
 type Global struct {
 	Servers map[string]Server `yaml:"servers"`
@@ -249,12 +246,37 @@ func (g *Global) ServerNames() []string {
 	return names
 }
 
+// NameFor returns the nickname of s if it's known.
+func (g *Global) NameFor(s Server) (string, bool) {
+	for n, k := range g.Servers {
+		if k == s {
+			return n, true
+		}
+	}
+	return "", false
+}
+
 // Remember stores a server under name (defaults to its host) and saves.
 func (g *Global) Remember(name string, s Server) error {
 	if name == "" {
 		name = s.Host
 	}
+	if old, ok := g.NameFor(s); ok && old != name {
+		delete(g.Servers, old)
+	}
 	g.Servers[name] = s
+	return g.save()
+}
+
+func (g *Global) Forget(name string) error {
+	if _, ok := g.Servers[name]; !ok {
+		return fmt.Errorf("no server named %q", name)
+	}
+	delete(g.Servers, name)
+	return g.save()
+}
+
+func (g *Global) save() error {
 	p, err := globalPath()
 	if err != nil {
 		return err

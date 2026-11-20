@@ -1,5 +1,5 @@
-// Package initflow implements `scarlet init`: a guided setup that writes
-// scarlet.yaml + the GitHub Actions workflow, prepares the VPS, and
+// Package initflow implements `scarlet init` (run inside a repo): a guided
+// setup that saves the app config on the server, writes the GitHub Actions workflow, prepares the VPS, and
 // optionally commits and pushes so the first build starts right away.
 package initflow
 
@@ -47,7 +47,7 @@ func Run() error {
 
 	root, err := gitRoot()
 	if err != nil {
-		return errors.New("not inside a git repository")
+		return errors.New("not inside a git repository. Run `scarlet init` in the project you want to deploy")
 	}
 	repo, err := gh.CurrentRepo()
 	if err != nil {
@@ -55,38 +55,84 @@ func Run() error {
 	}
 	ok("GitHub repo %s", repo.NameWithOwner)
 
-	cfgPath := filepath.Join(root, config.FileName)
-	wfPath := filepath.Join(root, ".github", "workflows", gh.Workflow)
-	if _, err := os.Stat(cfgPath); err == nil {
-		overwrite := false
-		if err := huh.NewConfirm().Title("scarlet.yaml already exists. Overwrite it?").Value(&overwrite).Run(); err != nil {
-			return err
-		}
-		if !overwrite {
-			return nil
-		}
-	}
-
-	// ---- app ----
 	dockerfile := "Dockerfile"
 	if _, err := os.Stat(filepath.Join(root, dockerfile)); err != nil {
 		return errors.New("no Dockerfile at the repo root. scarlet builds a Docker image per commit, so add one and re-run `scarlet init`")
 	}
 	ok("Found %s", dockerfile)
+	wfPath := filepath.Join(root, ".github", "workflows", gh.Workflow)
 
+	// ---- server ----
+	server, serverName, err := askServer()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	step("Connecting to %s", server)
+	if err := vps.Ping(ctx, server); err != nil {
+		fmt.Println()
+		warn("Can't SSH in non-interactively: %v", err)
+		fmt.Println(dimStyle.Render(fmt.Sprintf("  scarlet needs key-based SSH. Try: ssh-copy-id %s", server.Target())))
+		return errors.New("ssh connection failed")
+	}
+	ok("SSH works")
+
+	facts, err := ensureServerReady(ctx, server)
+	if err != nil {
+		return err
+	}
+	if !facts.OK("ghcr") {
+		if err := askRegistryLogin(ctx, server, repo, serverName); err != nil {
+			return err
+		}
+	} else {
+		ok("Server can pull from ghcr.io")
+	}
+	if g, err := config.LoadGlobal(); err == nil {
+		_ = g.Remember(serverName, server)
+	}
+
+	// ---- existing apps on this server (re-running init updates in place) ----
+	ov, err := vps.LoadOverview(ctx, serverName, server, vps.OverviewOpts{})
+	if err != nil {
+		return err
+	}
+	var existing *config.App
+	for _, a := range ov.Apps {
+		if strings.EqualFold(a.Repo, repo.NameWithOwner) {
+			existing = a
+			break
+		}
+	}
+	if existing != nil {
+		ok("Updating existing app %q on %s", existing.Name, serverName)
+	}
+
+	// ---- app ----
+	name := sanitizeName(repo.Name())
 	branch := repo.DefaultBranchRef.Name
 	if branch == "" {
 		branch = "main"
 	}
-	name := sanitizeName(repo.Name())
 	port := strconv.Itoa(exposedPort(filepath.Join(root, dockerfile), 3000))
 	health := "/"
-
+	if existing != nil {
+		name, branch, port, health = existing.Name, existing.Branch, strconv.Itoa(existing.Port), existing.Healthcheck
+	}
+	nameFree := func(s string) error {
+		if err := validName(s); err != nil {
+			return err
+		}
+		if a := ov.App(s); a != nil && !strings.EqualFold(a.Repo, repo.NameWithOwner) {
+			return fmt.Errorf("%q is already used on %s by %s", s, serverName, a.Repo)
+		}
+		return nil
+	}
 	err = huh.NewForm(huh.NewGroup(
-		huh.NewInput().Title("App name").Description("Used for container names on the server.").
-			Value(&name).Validate(validName),
+		huh.NewInput().Title("App name").Description("How it shows up in scarlet, and in container names on the server.").
+			Value(&name).Validate(nameFree),
 		huh.NewInput().Title("Branch to build").Value(&branch).Validate(required),
-		huh.NewInput().Title("Container port").Description("The port your app listens on inside the container.").
+		huh.NewInput().Title("Container port").Description("The port your app listens on inside the container (scarlet also sets $PORT).").
 			Value(&port).Validate(validPort),
 		huh.NewInput().Title("Health check path").
 			Description("Must return 2xx/3xx before traffic switches over. Leave empty to only check the container stays up.").
@@ -101,66 +147,11 @@ func Run() error {
 		return err
 	}
 
-	// ---- server ----
-	server, serverName, err := askServer()
-	if err != nil {
-		return err
+	var prevEnvs map[string]config.Environment
+	if existing != nil {
+		prevEnvs = existing.Environments
 	}
-
-	ctx := context.Background()
-	step("Connecting to %s", server)
-	if err := vps.Ping(ctx, server); err != nil {
-		fmt.Println()
-		warn("Can't SSH in non-interactively: %v", err)
-		fmt.Println(dimStyle.Render(fmt.Sprintf("  scarlet needs key-based SSH. Try: ssh-copy-id %s", server.Target())))
-		return errors.New("ssh connection failed")
-	}
-	ok("SSH works")
-
-	facts, err := vps.Check(ctx, server)
-	if err != nil {
-		return err
-	}
-	if !facts.OK("setup") || !facts.OK("docker") {
-		doSetup := true
-		email := ""
-		err := huh.NewForm(huh.NewGroup(
-			huh.NewConfirm().Title("Prepare this server for scarlet?").
-				Description("Installs Docker if missing, creates /opt/scarlet and starts Caddy on ports 80/443 for automatic HTTPS. May ask for your sudo password.").
-				Value(&doSetup),
-			huh.NewInput().Title("Email for Let's Encrypt (optional)").Value(&email),
-		)).Run()
-		if err != nil {
-			return err
-		}
-		if !doSetup {
-			return errors.New("server setup is required; re-run `scarlet init` when ready")
-		}
-		if err := vps.Setup(server, strings.TrimSpace(email)); err != nil {
-			return fmt.Errorf("server setup failed: %w", err)
-		}
-		if facts, err = vps.Check(ctx, server); err != nil {
-			return err
-		}
-	}
-	if facts["docker"] != "ok" {
-		return fmt.Errorf("%s can't run docker without sudo. If you were just added to the docker group, re-run `scarlet init` to pick it up", server.User)
-	}
-	ok("Server ready (%s)", facts["arch"])
-	if !facts.OK("caddy") {
-		warn("Caddy isn't running, so domains won't work. Use host ports, or free ports 80/443 and run `scarlet server setup`.")
-	}
-
-	if !facts.OK("ghcr") {
-		if err := askRegistryLogin(ctx, server, repo, serverName); err != nil {
-			return err
-		}
-	} else {
-		ok("Server can pull from ghcr.io")
-	}
-
-	// ---- environments ----
-	envs, err := askEnvironments(name, facts.OK("caddy"))
+	envs, err := askEnvironments(name, facts.OK("caddy"), prevEnvs)
 	if err != nil {
 		return err
 	}
@@ -176,31 +167,27 @@ func Run() error {
 		Port:         atoi(port),
 		Healthcheck:  health,
 		Retention:    20,
-		Server:       server,
 		Environments: envs,
+		Server:       server,
+		ServerName:   serverName,
 	}
 	if err := app.Validate(); err != nil {
 		return err
 	}
 
-	// ---- env files ----
 	if err := askEnvFiles(ctx, app, root); err != nil {
 		return err
 	}
 
-	// ---- write files ----
-	if err := app.Save(cfgPath); err != nil {
-		return err
+	// ---- save ----
+	if err := vps.SaveApp(ctx, app); err != nil {
+		return fmt.Errorf("saving app config on server: %w", err)
 	}
-	ok("Wrote %s", rel(root, cfgPath))
+	ok("Saved app config on %s (%s/apps/%s/app.yaml)", serverName, vps.Root, app.Name)
 	if err := writeWorkflow(wfPath, app); err != nil {
 		return err
 	}
 	ok("Wrote %s", rel(root, wfPath))
-
-	if g, err := config.LoadGlobal(); err == nil {
-		_ = g.Remember(serverName, server)
-	}
 
 	var domains []string
 	for _, n := range app.EnvNames() {
@@ -212,7 +199,55 @@ func Run() error {
 		warn("Point DNS for %s at %s (A/AAAA record) so HTTPS certificates can be issued.", strings.Join(domains, ", "), server.Host)
 	}
 
-	return commitAndPush(root, cfgPath, wfPath, branch)
+	return commitAndPush(root, wfPath, branch)
+}
+
+// ensureServerReady bootstraps the server if needed and returns its facts.
+func ensureServerReady(ctx context.Context, server config.Server) (vps.Facts, error) {
+	facts, err := vps.Check(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	if !facts.OK("setup") || !facts.OK("docker") {
+		doSetup := true
+		email := ""
+		err := huh.NewForm(huh.NewGroup(
+			huh.NewConfirm().Title("Prepare this server for scarlet?").
+				Description("Installs Docker if missing, creates /opt/scarlet and starts Caddy on ports 80/443 for automatic HTTPS. May ask for your sudo password.").
+				Value(&doSetup),
+			huh.NewInput().Title("Email for Let's Encrypt (optional)").Value(&email),
+		)).Run()
+		if err != nil {
+			return nil, err
+		}
+		if !doSetup {
+			return nil, errors.New("server setup is required; re-run when ready")
+		}
+		if err := vps.Setup(server, strings.TrimSpace(email)); err != nil {
+			return nil, fmt.Errorf("server setup failed: %w", err)
+		}
+		if facts, err = vps.Check(ctx, server); err != nil {
+			return nil, err
+		}
+	}
+	if facts["docker"] != "ok" {
+		return nil, fmt.Errorf("%s can't run docker without sudo. If you were just added to the docker group, re-run to pick it up", server.User)
+	}
+	ok("Server ready (%s)", facts["arch"])
+	if !facts.OK("caddy") {
+		warn("Caddy isn't running, so domains won't work. Use host ports, or free ports 80/443 and run `scarlet server setup`.")
+	}
+	return facts, nil
+}
+
+// EnsureServer is used by `scarlet server add` to check/bootstrap a server.
+func EnsureServer(ctx context.Context, server config.Server) error {
+	if err := vps.Ping(ctx, server); err != nil {
+		return fmt.Errorf("can't SSH in non-interactively (%v). scarlet needs key-based SSH: ssh-copy-id %s", err, server.Target())
+	}
+	ok("SSH works")
+	_, err := ensureServerReady(ctx, server)
+	return err
 }
 
 func askServer() (config.Server, string, error) {
@@ -285,12 +320,15 @@ func askRegistryLogin(ctx context.Context, s config.Server, repo gh.Repo, server
 	return nil
 }
 
-func askEnvironments(name string, caddy bool) (map[string]config.Environment, error) {
+func askEnvironments(name string, caddy bool, prev map[string]config.Environment) (map[string]config.Environment, error) {
 	envs := map[string]config.Environment{}
 	defaults := map[string]string{config.Staging: "8081", config.Production: "8080"}
 	for _, env := range []string{config.Staging, config.Production} {
-		var domain string
+		domain := prev[env].Domain
 		hostPort := defaults[env]
+		if p := prev[env].HostPort; p != 0 {
+			hostPort = strconv.Itoa(p)
+		}
 		desc := "e.g. " + env + "." + name + ".com. Leave empty to expose a port on the server instead."
 		if env == config.Production {
 			desc = "e.g. " + name + ".com. Leave empty to expose a port on the server instead."
@@ -382,22 +420,22 @@ func writeWorkflow(path string, app *config.App) error {
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
-func commitAndPush(root, cfgPath, wfPath, branch string) error {
+func commitAndPush(root, wfPath, branch string) error {
 	current, _ := git(root, "rev-parse", "--abbrev-ref", "HEAD")
 	fmt.Println()
-	title := "Commit these files and push to start the first build?"
+	title := "Commit the workflow and push to start the first build?"
 	if current != branch {
-		title = fmt.Sprintf("Commit these files on %q and push? (builds start once this reaches %q)", current, branch)
+		title = fmt.Sprintf("Commit the workflow on %q and push? (builds start once this reaches %q)", current, branch)
 	}
 	doIt := true
 	if err := huh.NewConfirm().Title(title).Value(&doIt).Run(); err != nil {
 		return err
 	}
 	if !doIt {
-		fmt.Println(dimStyle.Render("  When ready: git add scarlet.yaml .github/workflows/scarlet.yml && git commit -m \"ci: set up scarlet\" && git push"))
+		fmt.Println(dimStyle.Render("  When ready: git add .github/workflows/scarlet.yml && git commit -m \"ci: set up scarlet\" && git push"))
 		return nil
 	}
-	if _, err := git(root, "add", rel(root, cfgPath), rel(root, wfPath)); err != nil {
+	if _, err := git(root, "add", rel(root, wfPath)); err != nil {
 		return err
 	}
 	if _, err := git(root, "diff", "--cached", "--quiet"); err == nil {
@@ -413,7 +451,7 @@ func commitAndPush(root, cfgPath, wfPath, branch string) error {
 	}
 	ok("Pushed %s", current)
 	fmt.Println()
-	fmt.Println("Next: run " + headStyle.Render("scarlet") + " to watch the build and deploy it to staging.")
+	fmt.Println("Next: run " + headStyle.Render("scarlet") + " (from anywhere) to watch the build and deploy it.")
 	return nil
 }
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"scarlet/internal/config"
+	"scarlet/internal/fleet"
 	"scarlet/internal/gh"
 	"scarlet/internal/initflow"
 	"scarlet/internal/tui"
@@ -26,42 +26,50 @@ var Version = "dev"
 var (
 	sOK   = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
 	sErr  = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	sWarn = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
 	sDim  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	sHead = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("204"))
-	sSHA  = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
 )
+
+// serverFlag is the global --server/-s (nickname or user@host).
+var serverFlag string
 
 func Execute() {
 	root := &cobra.Command{
 		Use:   "scarlet",
 		Short: "Build every commit, deploy any of them to your VPS",
-		Long: `scarlet builds a Docker image for every commit on your main branch (GitHub
-Actions → GHCR) and lets you point staging or production at any commit.
+		Long: `scarlet builds a Docker image for every commit on main (GitHub Actions → GHCR)
+and lets you point staging or production at any commit, on any of your servers.
 
-Run it with no arguments inside a repo to open the dashboard.`,
+  scarlet               dashboard: servers → apps → commit history (works anywhere)
+  scarlet init          set up a project (run inside its repo)
+  scarlet server add    add a server you (or a teammate) already set up
+
+Commands that act on an app take its name first, e.g. ` + "`scarlet deploy api staging`" + `.
+Inside a repo set up with scarlet, the name can be left out.`,
 		Version:       Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
-			if errors.Is(err, config.ErrNotFound) {
-				fmt.Println(sDim.Render("No scarlet.yaml here. Run `scarlet init` to set this repo up, or `scarlet apps` to see what's running."))
+			servers, err := fleet.Servers(serverFlag)
+			if err != nil {
+				fmt.Println(sDim.Render("No servers yet. Add one with ") + "scarlet server add user@host" +
+					sDim.Render(", or run ") + "scarlet init" + sDim.Render(" inside a project."))
 				return nil
-			} else if err != nil {
-				return err
 			}
-			return tui.Run(app)
+			return tui.Run(servers, gh.LocalRepo())
 		},
 	}
+	root.PersistentFlags().StringVarP(&serverFlag, "server", "s", "", "server nickname or user@host (default: all known servers)")
 
 	root.AddCommand(
 		&cobra.Command{
 			Use:   "init",
-			Short: "Set up build + deploy for this repo (interactive)",
+			Short: "Set up build + deploy for the repo you're in (interactive)",
 			RunE:  func(*cobra.Command, []string) error { return initflow.Run() },
 		},
 		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(),
-		logsCmd(), envCmd(), serverCmd(),
+		logsCmd(), envCmd(), removeCmd(), serverCmd(),
 	)
 
 	if err := root.Execute(); err != nil {
@@ -74,90 +82,67 @@ func ctx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 5*time.Minute)
 }
 
+// resolve parses `[app] <want...>` and checks the remaining arg count.
+func resolve(args []string, min, max int, usage string) (*config.App, []string, error) {
+	c, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	app, rest, err := fleet.ResolveArgs(c, serverFlag, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(rest) < min || len(rest) > max {
+		return nil, nil, fmt.Errorf("usage: scarlet %s", usage)
+	}
+	return app, rest, nil
+}
+
 // ---- apps ----
 
 func appsCmd() *cobra.Command {
-	var server string
 	var all, noStats bool
 	c := &cobra.Command{
 		Use:     "apps",
 		Aliases: []string{"ls", "ps"},
-		Short:   "List everything scarlet runs on your server(s)",
+		Short:   "List every app on every server, with what's deployed",
 		RunE: func(*cobra.Command, []string) error {
-			servers, err := resolveServers(server)
+			servers, err := fleet.Servers(serverFlag)
 			if err != nil {
 				return err
 			}
-			for i, s := range servers {
+			states := fleet.Load(context.Background(), servers, vps.OverviewOpts{Stats: !noStats, All: all})
+			for i, st := range states {
 				if i > 0 {
 					fmt.Println()
 				}
-				fmt.Println(sHead.Render(s.name) + sDim.Render("  "+s.server.String()))
-				c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				cs, others, err := vps.Status(c, s.server, vps.StatusOpts{Stats: !noStats, All: all})
-				cancel()
-				if err != nil {
-					fmt.Println(sErr.Render(" " + err.Error()))
-					continue
+				fmt.Println(sHead.Render(st.Name) + sDim.Render("  "+st.Server.Server.String()))
+				switch {
+				case st.Err != nil:
+					fmt.Println(sErr.Render(" unreachable: " + st.Err.Error()))
+				case st.Overview.NotSetUp:
+					fmt.Println(sWarn.Render(" not set up. Run `scarlet server setup " + st.Name + "`"))
+				default:
+					fmt.Print(tui.AppsTable(st.Overview, all))
+					if n := len(st.Overview.Others); n > 0 && !all {
+						fmt.Println(sDim.Render(fmt.Sprintf(" + %d other containers (-a to show)", n)))
+					}
 				}
-				fmt.Print(tui.AppsTable(cs, others, !noStats))
 			}
 			return nil
 		},
 	}
-	c.Flags().StringVarP(&server, "server", "s", "", "server nickname or user@host (default: this repo's server, else all known)")
 	c.Flags().BoolVarP(&all, "all", "a", false, "also show containers not managed by scarlet")
-	c.Flags().BoolVar(&noStats, "no-stats", false, "skip CPU/memory (faster)")
+	c.Flags().BoolVar(&noStats, "no-stats", false, "skip memory usage (faster)")
 	return c
-}
-
-type namedServer struct {
-	name   string
-	server config.Server
-}
-
-func resolveServers(flag string) ([]namedServer, error) {
-	g, _ := config.LoadGlobal()
-	if flag != "" {
-		if s, ok := g.Servers[flag]; ok {
-			return []namedServer{{flag, s}}, nil
-		}
-		return []namedServer{{flag, parseServer(flag)}}, nil
-	}
-	if app, err := config.LoadApp(); err == nil {
-		return []namedServer{{app.Server.Host, app.Server}}, nil
-	}
-	if len(g.Servers) == 0 {
-		return nil, errors.New("no known servers yet. Run `scarlet init` in a repo, or pass --server user@host")
-	}
-	var out []namedServer
-	for _, n := range g.ServerNames() {
-		out = append(out, namedServer{n, g.Servers[n]})
-	}
-	return out, nil
-}
-
-func parseServer(s string) config.Server {
-	var srv config.Server
-	if u, h, ok := strings.Cut(s, "@"); ok {
-		srv.User, s = u, h
-	}
-	if h, p, ok := strings.Cut(s, ":"); ok {
-		srv.Port, _ = strconv.Atoi(p)
-		s = h
-	}
-	srv.Host = s
-	return srv
 }
 
 // ---- status ----
 
 func statusCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "status",
-		Short: "Show what's deployed for this app, plus recent deploys",
-		RunE: func(*cobra.Command, []string) error {
-			app, err := config.LoadApp()
+		Use:   "status [app]",
+		Short: "What's deployed for an app, plus recent deploys",
+		RunE: func(_ *cobra.Command, args []string) error {
+			app, _, err := resolve(args, 0, 0, "status [app]")
 			if err != nil {
 				return err
 			}
@@ -167,13 +152,18 @@ func statusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Println(sHead.Render(app.Name) + sDim.Render("  "+app.Server.String()))
+			fmt.Println(sHead.Render(app.Name) + sDim.Render("  "+app.Repo+" · "+app.ServerName))
 			for _, env := range app.EnvNames() {
+				url := app.Environments[env].URL(app.Server.Host)
 				if k, ok := cur[env]; ok {
-					fmt.Printf(" %-12s %s  %s  %s\n", env, sSHA.Render(gh.Short(k.SHA)), k.Status,
-						sDim.Render("deployed "+k.DeployedAt.Local().Format("Jan 2 15:04")+" by "+k.DeployedBy))
+					msg := k.Message
+					if msg == "" {
+						msg = "commit " + gh.Short(k.SHA)
+					}
+					fmt.Printf(" %-12s %s  %s\n", env, msg, sDim.Render(fmt.Sprintf("(%s) %s · by %s · %s · %s",
+						gh.Short(k.SHA), k.DeployedAt.Local().Format("Jan 2 15:04"), k.DeployedBy, k.Status, url)))
 				} else {
-					fmt.Printf(" %-12s %s\n", env, sDim.Render("not deployed"))
+					fmt.Printf(" %-12s %s\n", env, sDim.Render("not deployed · "+url))
 				}
 			}
 			hist, err := vps.History(c, app, "")
@@ -183,8 +173,8 @@ func statusCmd() *cobra.Command {
 					if i == 10 {
 						break
 					}
-					fmt.Printf(" %s  %-12s %s  %s\n", sDim.Render(h.At.Local().Format("Jan 2 15:04")), h.Env,
-						sSHA.Render(gh.Short(h.SHA)), sDim.Render(h.DeployedBy))
+					fmt.Printf(" %s  %-12s %s %s\n", sDim.Render(h.At.Local().Format("Jan 2 15:04")), h.Env,
+						h.Message, sDim.Render("("+gh.Short(h.SHA)+") by "+h.DeployedBy))
 				}
 			}
 			return nil
@@ -197,28 +187,26 @@ func statusCmd() *cobra.Command {
 func deployCmd() *cobra.Command {
 	var yes bool
 	c := &cobra.Command{
-		Use:   "deploy <env> [commit]",
+		Use:   "deploy [app] <env> [commit]",
 		Short: "Deploy a commit (default: newest successful build) to an environment",
-		Args:  cobra.RangeArgs(1, 2),
+		Args:  cobra.RangeArgs(1, 3),
 		RunE: func(_ *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
+			app, rest, err := resolve(args, 1, 2, "deploy [app] <env> [commit]")
 			if err != nil {
 				return err
 			}
-			var sha string
-			if len(args) == 2 {
-				if sha, err = gh.ResolveSHA(app.Repo, args[1]); err != nil {
+			var commit gh.Commit
+			if len(rest) == 2 {
+				if commit, err = gh.ResolveCommit(app.Repo, rest[1]); err != nil {
 					return err
 				}
 			} else {
-				latest, err := gh.LatestBuilt(app.Repo, app.Branch)
-				if err != nil {
+				if commit, err = gh.LatestBuilt(app.Repo, app.Branch); err != nil {
 					return err
 				}
-				sha = latest.SHA
-				fmt.Println(sDim.Render("Newest build: ") + sSHA.Render(latest.Short()) + " " + latest.Message)
+				fmt.Println(sDim.Render("Newest build: ") + commit.Message + sDim.Render(" ("+commit.Short()+")"))
 			}
-			return doDeploy(app, args[0], sha, yes)
+			return doDeploy(app, rest[0], commit.SHA, commit.Message, yes)
 		},
 	}
 	c.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
@@ -229,24 +217,18 @@ func promoteCmd() *cobra.Command {
 	var yes bool
 	var from, to string
 	c := &cobra.Command{
-		Use:   "promote",
+		Use:   "promote [app]",
 		Short: "Deploy whatever is on staging to production",
-		RunE: func(*cobra.Command, []string) error {
-			app, err := config.LoadApp()
+		RunE: func(_ *cobra.Command, args []string) error {
+			app, _, err := resolve(args, 0, 0, "promote [app]")
 			if err != nil {
 				return err
 			}
-			c, cancel := ctx()
-			cur, err := vps.Current(c, app)
-			cancel()
+			src, err := currentOn(app, from)
 			if err != nil {
 				return err
 			}
-			src, ok := cur[from]
-			if !ok {
-				return fmt.Errorf("nothing deployed on %s", from)
-			}
-			return doDeploy(app, to, src.SHA, yes)
+			return doDeploy(app, to, src.SHA, src.Message, yes)
 		},
 	}
 	c.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
@@ -258,25 +240,19 @@ func promoteCmd() *cobra.Command {
 func redeployCmd() *cobra.Command {
 	var yes bool
 	c := &cobra.Command{
-		Use:   "redeploy <env>",
+		Use:   "redeploy [app] <env>",
 		Short: "Recreate the running container (same commit, picks up env changes)",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
+			app, rest, err := resolve(args, 1, 1, "redeploy [app] <env>")
 			if err != nil {
 				return err
 			}
-			c, cancel := ctx()
-			cur, err := vps.Current(c, app)
-			cancel()
+			k, err := currentOn(app, rest[0])
 			if err != nil {
 				return err
 			}
-			k, ok := cur[args[0]]
-			if !ok {
-				return fmt.Errorf("nothing deployed on %s yet", args[0])
-			}
-			return doDeploy(app, args[0], k.SHA, yes)
+			return doDeploy(app, rest[0], k.SHA, k.Message, yes)
 		},
 	}
 	c.Flags().BoolVarP(&yes, "yes", "y", false, "don't ask for confirmation")
@@ -286,15 +262,15 @@ func redeployCmd() *cobra.Command {
 func rollbackCmd() *cobra.Command {
 	var yes bool
 	c := &cobra.Command{
-		Use:   "rollback <env>",
+		Use:   "rollback [app] <env>",
 		Short: "Go back to the previously deployed commit",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
+			app, rest, err := resolve(args, 1, 1, "rollback [app] <env>")
 			if err != nil {
 				return err
 			}
-			env := args[0]
+			env := rest[0]
 			c, cancel := ctx()
 			cur, err := vps.Current(c, app)
 			if err != nil {
@@ -309,9 +285,9 @@ func rollbackCmd() *cobra.Command {
 			now := cur[env].SHA
 			for _, h := range hist {
 				if h.SHA != now {
-					fmt.Println(sDim.Render("Previous deploy: ") + sSHA.Render(gh.Short(h.SHA)) +
-						sDim.Render(" ("+h.At.Local().Format("Jan 2 15:04")+")"))
-					return doDeploy(app, env, h.SHA, yes)
+					fmt.Println(sDim.Render("Previous deploy: ") + h.Message +
+						sDim.Render(" ("+gh.Short(h.SHA)+", "+h.At.Local().Format("Jan 2 15:04")+" by "+h.DeployedBy+")"))
+					return doDeploy(app, env, h.SHA, h.Message, yes)
 				}
 			}
 			return fmt.Errorf("no earlier deploy of %s to roll back to", env)
@@ -321,31 +297,56 @@ func rollbackCmd() *cobra.Command {
 	return c
 }
 
-func doDeploy(app *config.App, env, sha string, yes bool) error {
+func currentOn(app *config.App, env string) (vps.Container, error) {
+	if _, err := app.Env(env); err != nil {
+		return vps.Container{}, err
+	}
+	c, cancel := ctx()
+	defer cancel()
+	cur, err := vps.Current(c, app)
+	if err != nil {
+		return vps.Container{}, err
+	}
+	k, ok := cur[env]
+	if !ok {
+		return k, fmt.Errorf("nothing deployed on %s/%s yet", app.Name, env)
+	}
+	return k, nil
+}
+
+func doDeploy(app *config.App, env, sha, message string, yes bool) error {
 	if _, err := app.Env(env); err != nil {
 		return err
 	}
+	label := message
+	if label == "" {
+		label = gh.Short(sha)
+	}
 	if !yes && env == config.Production {
 		ok := false
-		err := huh.NewConfirm().Title(fmt.Sprintf("Deploy %s to production?", gh.Short(sha))).Value(&ok).Run()
-		if err != nil {
+		title := fmt.Sprintf("Deploy “%s” to %s/production?", label, app.Name)
+		if err := huh.NewConfirm().Title(title).Value(&ok).Run(); err != nil {
 			return err
 		}
 		if !ok {
 			return nil
 		}
 	}
-	fmt.Println(sHead.Render("Deploying ") + sSHA.Render(gh.Short(sha)) + sHead.Render(" → "+env))
+	fmt.Println(sHead.Render("Deploying ") + label + sDim.Render(" ("+gh.Short(sha)+")") + sHead.Render(" → "+app.Name+"/"+env))
 	c, cancel := ctx()
 	defer cancel()
-	err := vps.Deploy(c, app, env, sha, os.Stdout)
-	if errors.Is(err, vps.ErrImageMissing) {
-		return fmt.Errorf("no image for %s in GHCR. Rebuild it with: gh workflow run %s -f sha=%s", gh.Short(sha), gh.Workflow, sha)
-	}
-	if err != nil {
+	err := vps.Deploy(c, app, vps.DeployRequest{Env: env, SHA: sha, Message: message, Actor: gh.Actor()}, os.Stdout)
+	var busy *vps.BusyError
+	switch {
+	case errors.Is(err, vps.ErrImageMissing):
+		return fmt.Errorf("no image for %s in GHCR. Rebuild it with: gh workflow run %s -R %s -f sha=%s",
+			gh.Short(sha), gh.Workflow, app.Repo, sha)
+	case errors.As(err, &busy):
+		return errors.New(strings.TrimPrefix(strings.TrimSpace(busy.Msg), "!! "))
+	case err != nil:
 		return err
 	}
-	fmt.Println(sOK.Render("✓ ") + env + " is on " + gh.Short(sha))
+	fmt.Println(sOK.Render("✓ ") + app.Name + "/" + env + " is now on “" + label + "”")
 	return nil
 }
 
@@ -355,18 +356,18 @@ func logsCmd() *cobra.Command {
 	var follow bool
 	var tail int
 	c := &cobra.Command{
-		Use:   "logs <env>",
+		Use:   "logs [app] <env>",
 		Short: "Show container logs",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
+			app, rest, err := resolve(args, 1, 1, "logs [app] <env>")
 			if err != nil {
 				return err
 			}
-			if _, err := app.Env(args[0]); err != nil {
+			if _, err := app.Env(rest[0]); err != nil {
 				return err
 			}
-			return vps.Logs(app, args[0], tail, follow)
+			return vps.Logs(app, rest[0], tail, follow)
 		},
 	}
 	c.Flags().BoolVarP(&follow, "follow", "f", false, "stream new log lines")
@@ -379,42 +380,42 @@ func logsCmd() *cobra.Command {
 func envCmd() *cobra.Command {
 	c := &cobra.Command{Use: "env", Short: "Manage environment variables stored on the server"}
 	push := &cobra.Command{
-		Use:   "push <env> <file>",
+		Use:   "push [app] <env> <file>",
 		Short: "Upload a .env file (replaces the current one), then redeploy to apply",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.RangeArgs(2, 3),
 		RunE: func(_ *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
+			app, rest, err := resolve(args, 2, 2, "env push [app] <env> <file>")
 			if err != nil {
 				return err
 			}
-			if _, err := app.Env(args[0]); err != nil {
+			if _, err := app.Env(rest[0]); err != nil {
 				return err
 			}
-			b, err := os.ReadFile(args[1])
+			b, err := os.ReadFile(rest[1])
 			if err != nil {
 				return err
 			}
 			c, cancel := ctx()
 			defer cancel()
-			if err := vps.PushEnv(c, app, args[0], b); err != nil {
+			if err := vps.PushEnv(c, app, rest[0], b); err != nil {
 				return err
 			}
-			fmt.Println(sOK.Render("✓ ") + "Uploaded. Apply with: scarlet redeploy " + args[0])
+			fmt.Println(sOK.Render("✓ ") + "Uploaded. Apply with: scarlet redeploy " + app.Name + " " + rest[0])
 			return nil
 		},
 	}
 	pull := &cobra.Command{
-		Use:   "pull <env>",
+		Use:   "pull [app] <env>",
 		Short: "Print the server's .env for an environment",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			app, err := config.LoadApp()
+			app, rest, err := resolve(args, 1, 1, "env pull [app] <env>")
 			if err != nil {
 				return err
 			}
 			c, cancel := ctx()
 			defer cancel()
-			out, err := vps.PullEnv(c, app, args[0])
+			out, err := vps.PullEnv(c, app, rest[0])
 			if err != nil {
 				return err
 			}
@@ -426,31 +427,84 @@ func envCmd() *cobra.Command {
 	return c
 }
 
-// ---- server ----
+// ---- remove ----
 
-func serverCmd() *cobra.Command {
-	c := &cobra.Command{Use: "server", Short: "Manage servers"}
-	var email string
-	setup := &cobra.Command{
-		Use:   "setup [nickname|user@host]",
-		Short: "Install/repair Docker, Caddy and scarlet's directories on a server",
-		Args:  cobra.MaximumNArgs(1),
+func removeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "remove <app>",
+		Short: "Delete an app from its server (containers, routes, config, env files)",
+		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			flag := ""
-			if len(args) == 1 {
-				flag = args[0]
-			}
-			servers, err := resolveServers(flag)
+			app, _, err := resolve(args, 0, 0, "remove <app>")
 			if err != nil {
 				return err
 			}
-			if len(servers) != 1 {
-				return errors.New("several known servers; pass one: scarlet server setup <nickname>")
+			if app.Name != args[0] {
+				return fmt.Errorf("no app named %q", args[0])
 			}
-			return vps.Setup(servers[0].server, email)
+			var typed string
+			err = huh.NewInput().
+				Title(fmt.Sprintf("This deletes %s from %s, including its env files. Type the app name to confirm:", app.Name, app.ServerName)).
+				Value(&typed).Run()
+			if err != nil {
+				return err
+			}
+			if typed != app.Name {
+				return errors.New("name didn't match, nothing removed")
+			}
+			c, cancel := ctx()
+			defer cancel()
+			if err := vps.RemoveApp(c, app, os.Stdout); err != nil {
+				return err
+			}
+			fmt.Println(sDim.Render("The GitHub workflow is still in " + app.Repo + "; delete .github/workflows/scarlet.yml there to stop builds."))
+			return nil
 		},
 	}
-	setup.Flags().StringVar(&email, "email", "", "email for Let's Encrypt")
+}
+
+// ---- server ----
+
+func serverCmd() *cobra.Command {
+	c := &cobra.Command{Use: "server", Short: "Manage the servers you deploy to"}
+
+	var name string
+	add := &cobra.Command{
+		Use:   "add <user@host[:port]>",
+		Short: "Add a server (checks SSH, offers to set it up if needed)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			s, err := config.ParseServer(args[0])
+			if err != nil {
+				return err
+			}
+			if s.User == "" {
+				return errors.New("include the SSH user, e.g. deploy@" + s.Host)
+			}
+			if name == "" {
+				name = s.Host
+			}
+			if !config.ValidName(name) && name != s.Host {
+				return errors.New("nickname must be lowercase letters, digits and dashes")
+			}
+			c, cancel := ctx()
+			defer cancel()
+			if err := initflow.EnsureServer(c, s); err != nil {
+				return err
+			}
+			g, err := config.LoadGlobal()
+			if err != nil {
+				return err
+			}
+			if err := g.Remember(name, s); err != nil {
+				return err
+			}
+			fmt.Println(sOK.Render("✓ ") + "Added " + name + ". Run " + sHead.Render("scarlet") + " to see its apps.")
+			return nil
+		},
+	}
+	add.Flags().StringVarP(&name, "name", "n", "", "nickname, e.g. prod-1 (default: the host)")
+
 	list := &cobra.Command{
 		Use:   "list",
 		Short: "List known servers",
@@ -459,12 +513,55 @@ func serverCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if len(g.Servers) == 0 {
+				fmt.Println(sDim.Render("No servers yet. Add one with `scarlet server add user@host`."))
+			}
 			for _, n := range g.ServerNames() {
 				fmt.Printf(" %-20s %s\n", n, sDim.Render(g.Servers[n].String()))
 			}
 			return nil
 		},
 	}
-	c.AddCommand(setup, list)
+
+	rm := &cobra.Command{
+		Use:   "remove <nickname>",
+		Short: "Forget a server on this machine (doesn't touch the server)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			g, err := config.LoadGlobal()
+			if err != nil {
+				return err
+			}
+			if err := g.Forget(args[0]); err != nil {
+				return err
+			}
+			fmt.Println(sOK.Render("✓ ") + "Forgot " + args[0])
+			return nil
+		},
+	}
+
+	var email string
+	setup := &cobra.Command{
+		Use:   "setup [nickname|user@host]",
+		Short: "Install/repair Docker, Caddy and scarlet's directories on a server",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			flag := serverFlag
+			if len(args) == 1 {
+				flag = args[0]
+			}
+			servers, err := fleet.Servers(flag)
+			if err != nil {
+				return err
+			}
+			if len(servers) != 1 {
+				return errors.New("several known servers; pass one: scarlet server setup <nickname>")
+			}
+			return vps.Setup(servers[0].Server, email)
+		},
+	}
+	setup.Flags().StringVar(&email, "email", "", "email for Let's Encrypt")
+
+	c.AddCommand(add, list, rm, setup)
 	return c
 }

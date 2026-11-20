@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"net/url"
 	"os/exec"
+	"os/user"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -171,15 +174,24 @@ func Rebuild(repo, branch, sha string) error {
 	return err
 }
 
-// ResolveSHA expands a short SHA, branch or tag to a full commit SHA.
-func ResolveSHA(repo, ref string) (string, error) {
-	var c struct {
-		SHA string `json:"sha"`
+// ResolveCommit expands a short SHA, branch or tag to a commit.
+func ResolveCommit(repo, ref string) (Commit, error) {
+	var r struct {
+		SHA     string `json:"sha"`
+		HTMLURL string `json:"html_url"`
+		Commit  struct {
+			Message string `json:"message"`
+			Author  struct {
+				Name string    `json:"name"`
+				Date time.Time `json:"date"`
+			} `json:"author"`
+		} `json:"commit"`
 	}
-	if err := api(fmt.Sprintf("repos/%s/commits/%s", repo, url.PathEscape(ref)), &c); err != nil {
-		return "", err
+	if err := api(fmt.Sprintf("repos/%s/commits/%s", repo, url.PathEscape(ref)), &r); err != nil {
+		return Commit{}, err
 	}
-	return c.SHA, nil
+	msg, _, _ := strings.Cut(r.Commit.Message, "\n")
+	return Commit{SHA: r.SHA, Message: msg, Author: r.Commit.Author.Name, Date: r.Commit.Author.Date, URL: r.HTMLURL}, nil
 }
 
 // LatestBuilt returns the newest commit on branch whose build succeeded.
@@ -198,4 +210,47 @@ func LatestBuilt(repo, branch string) (Commit, error) {
 		}
 	}
 	return Commit{}, fmt.Errorf("no successful scarlet build on %s yet (push a commit, or check the Actions tab)", branch)
+}
+
+// Behind returns how many commits branch has that sha doesn't.
+func Behind(repo, sha, branch string) (int, error) {
+	var r struct {
+		AheadBy int `json:"ahead_by"`
+	}
+	err := api(fmt.Sprintf("repos/%s/compare/%s...%s", repo, sha, url.PathEscape(branch)), &r)
+	return r.AheadBy, err
+}
+
+var (
+	actorOnce sync.Once
+	actor     string
+)
+
+// Actor is the GitHub login used to attribute deploys (falls back to the OS user).
+func Actor() string {
+	actorOnce.Do(func() {
+		if l, err := Login(); err == nil && l != "" {
+			actor = l
+			return
+		}
+		if u, err := user.Current(); err == nil {
+			actor = u.Username
+		}
+	})
+	return actor
+}
+
+var remoteRe = regexp.MustCompile(`github\.com[:/]([^/]+/[^/]+?)(\.git)?/?$`)
+
+// LocalRepo returns owner/name of the git repo in the current directory
+// from its origin remote, without calling GitHub. Empty if not in a repo.
+func LocalRepo() string {
+	out, err := exec.Command("git", "remote", "get-url", "origin").Output()
+	if err != nil {
+		return ""
+	}
+	if m := remoteRe.FindStringSubmatch(strings.TrimSpace(string(out))); m != nil {
+		return m[1]
+	}
+	return ""
 }

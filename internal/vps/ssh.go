@@ -4,6 +4,7 @@ package vps
 
 import (
 	"bytes"
+	"encoding/base64"
 	"context"
 	"errors"
 	"fmt"
@@ -127,16 +128,22 @@ func Interactive(s config.Server, script string) error {
 
 // Upload writes content to path on the server, creating parent dirs.
 func Upload(ctx context.Context, s config.Server, path string, content []byte, mode os.FileMode) error {
-	remote := fmt.Sprintf("umask 077; mkdir -p \"$(dirname %[1]s)\" && cat > %[1]s && chmod %[2]o %[1]s",
-		Quote(path), mode)
-	var errb bytes.Buffer
-	cmd := exec.CommandContext(ctx, "ssh", append(sshArgs(s, false), remote)...)
-	cmd.Stdin = bytes.NewReader(content)
-	cmd.Stderr = &errb
-	if err := cmd.Run(); err != nil {
-		return wrapErr(err, errb.String())
+	// Content travels base64-encoded inside the script, so uploads use the
+	// same single `bash -s` transport as everything else.
+	script := fmt.Sprintf("set -e\numask 077\nmkdir -p \"$(dirname %[1]s)\"\nbase64 -d > %[1]s.tmp <<'SCARLET_EOF'\n%[3]s\nSCARLET_EOF\nchmod %[2]o %[1]s.tmp\nmv %[1]s.tmp %[1]s\n",
+		Quote(path), mode, wrap76(base64.StdEncoding.EncodeToString(content)))
+	_, err := Run(ctx, s, script)
+	return err
+}
+
+func wrap76(s string) string {
+	var b strings.Builder
+	for len(s) > 76 {
+		b.WriteString(s[:76] + "\n")
+		s = s[76:]
 	}
-	return nil
+	b.WriteString(s)
+	return b.String()
 }
 
 // Ping checks that non-interactive ssh works.

@@ -1,6 +1,7 @@
 # Deploys IMAGE:SHA as APP/ENV_NAME.
-# Vars: ROOT APP ENV_NAME IMAGE SHA PORT DOMAIN HOST_PORT HEALTH ACTOR
-# Exit codes: 0 ok, 1 failed (previous version kept), 3 image not found.
+# Vars: ROOT APP ENV_NAME IMAGE SHA PORT DOMAIN HOST_PORT HEALTH ACTOR MESSAGE
+# Exit codes: 0 ok, 1 failed (previous version kept), 3 image not found,
+#             4 another deploy of this app/env is in progress.
 step() { echo "==> $*"; }
 
 NAME="scarlet-$APP-$ENV_NAME"
@@ -9,6 +10,17 @@ APPDIR="$ROOT/apps/$APP"
 ENVFILE="$APPDIR/$ENV_NAME.env"
 mkdir -p "$APPDIR"
 if [ ! -f "$ENVFILE" ]; then touch "$ENVFILE"; chmod 600 "$ENVFILE"; fi
+
+# One deploy per app/env at a time (released automatically when we exit).
+LOCK="$APPDIR/.$ENV_NAME.lock"
+exec 9>>"$LOCK"
+if command -v flock >/dev/null 2>&1; then
+  if ! flock -n 9; then
+    echo "!! $(cat "$LOCK.who" 2>/dev/null || echo someone) is deploying $APP/$ENV_NAME right now. Try again shortly." >&2
+    exit 4
+  fi
+  echo "$ACTOR" > "$LOCK.who"
+fi
 
 step "Pulling $IMAGE:${SHA:0:7}"
 if ! docker pull -q "$IMAGE:$SHA" >/dev/null; then
@@ -46,7 +58,7 @@ if ! docker run -d --name "$NEW" --network scarlet --restart unless-stopped \
   --env-file "$ENVFILE" -e PORT="$PORT" \
   --label scarlet.app="$APP" --label scarlet.env="$ENV_NAME" --label scarlet.sha="$SHA" \
   --label scarlet.domain="$DOMAIN" --label scarlet.host_port="$HOST_PORT" \
-  --label scarlet.deployed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --label scarlet.deployed_by="$ACTOR" \
+  --label scarlet.deployed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --label scarlet.deployed_by="$ACTOR" --label scarlet.message="$MESSAGE" \
   ${PUBLISH[@]+"${PUBLISH[@]}"} "$IMAGE:$SHA" >/dev/null; then
   docker rm -f "$NEW" >/dev/null 2>&1 || true
   restore_old
@@ -79,7 +91,7 @@ done
 if [ -z "$healthy" ]; then abort "Health check failed after 60s: GET $HEALTH on port $PORT"; fi
 
 if [ -n "$DOMAIN" ]; then
-  SITE="$ROOT/caddy/sites/$APP-$ENV_NAME.caddy"
+  SITE="$ROOT/caddy/sites/$APP.$ENV_NAME.caddy"  # app names have no dots, so this is unambiguous
   if [ -f "$SITE" ]; then cp "$SITE" "$SITE.bak"; fi
   printf '%s {\n\treverse_proxy %s:%s\n}\n' "$DOMAIN" "$NEW" "$PORT" > "$SITE"
   step "Switching $DOMAIN to new container"
@@ -97,7 +109,7 @@ if [ -n "$OLD" ]; then
   docker rm -f $OLD >/dev/null 2>&1 || true
 fi
 
-echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $ENV_NAME $SHA $ACTOR" >> "$APPDIR/history.log"
+printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ENV_NAME" "$SHA" "$ACTOR" "$MESSAGE" >> "$APPDIR/history.log"
 
 # Keep the 3 newest images of this app (≈ staging, production, one previous) plus anything in use.
 INUSE="$(docker ps -a --format '{{.Image}}')"

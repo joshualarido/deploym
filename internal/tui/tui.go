@@ -1,16 +1,10 @@
-// Package tui is the interactive dashboard: main's commit history with
-// build status and staging/production markers, plus deploy actions.
+// Package tui is the interactive dashboard: servers → apps → commit history.
 package tui
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"os/exec"
-	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -18,190 +12,121 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"scarlet/internal/config"
+	"scarlet/internal/fleet"
 	"scarlet/internal/gh"
 	"scarlet/internal/vps"
 )
 
-const commitLimit = 50
-
-type mode int
+type screen int
 
 const (
-	modeList mode = iota
-	modeConfirm
-	modeChooseEnv
-	modeRunning
-	modeDone
-	modeApps
+	scrServers screen = iota
+	scrApps
+	scrHistory
 )
 
-type action struct {
-	kind  string // deploy | rebuild
-	env   string
-	sha   string
-	title string
-}
-
 type Model struct {
-	app     *config.App
-	commits []gh.Commit
-	builds  map[string]gh.Build
-	current map[string]vps.Container
+	servers []fleet.Server
+	states  map[int]fleet.State
+	loading map[int]bool
+	behind  map[string]int
 
-	loading   bool
-	err       error
-	serverErr error
-	flash     string
+	screen         screen
+	srv            int // selected server
+	srvCur, appCur int
+	showOthers     bool
 
-	cursor, offset int
-	width, height  int
+	hist    *history
+	histSeq int
 
-	mode    mode
-	pending action
-	lines   []string
-	runErr  error
-	ran     action
-	spin    spinner.Model
-	lineCh  <-chan string
-	doneCh  <-chan error
+	repo   string // repo of the cwd, used to jump straight to its app
+	routed bool
 
-	apps        []vps.Container
-	others      []vps.Other
-	appsLoading bool
-	appsErr     error
+	width, height int
+	spin          spinner.Model
 }
 
-func New(app *config.App) Model {
+// New builds the dashboard model. repo (optional) is the cwd's GitHub repo.
+func New(servers []fleet.Server, repo string) Model {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = lipgloss.NewStyle().Foreground(cAccent)
-	return Model{app: app, loading: true, spin: sp, builds: map[string]gh.Build{}, current: map[string]vps.Container{}}
+	m := Model{servers: servers, states: map[int]fleet.State{}, loading: map[int]bool{},
+		behind: map[string]int{}, spin: sp, repo: repo}
+	if len(servers) == 1 {
+		m.screen = scrApps
+	}
+	for i := range servers {
+		m.loading[i] = true
+	}
+	return m
 }
 
-func Run(app *config.App) error {
-	_, err := tea.NewProgram(New(app), tea.WithAltScreen()).Run()
+func Run(servers []fleet.Server, repo string) error {
+	_, err := tea.NewProgram(New(servers, repo), tea.WithAltScreen()).Run()
 	return err
 }
 
-// ---- messages ----
-
-type dataMsg struct {
-	commits   []gh.Commit
-	builds    map[string]gh.Build
-	current   map[string]vps.Container
-	err       error
-	serverErr error
-	quiet     bool
+type stateMsg struct {
+	idx   int
+	st    fleet.State
+	stats bool
 }
-type tickMsg struct{}
-type lineMsg string
-type doneMsg struct{ err error }
-type appsMsg struct {
-	cs     []vps.Container
-	others []vps.Other
-	err    error
-}
-type flashMsg string
-
-func load(app *config.App, quiet bool) tea.Cmd {
-	return func() tea.Msg {
-		var wg sync.WaitGroup
-		var m dataMsg
-		var bErr error
-		m.quiet = quiet
-		wg.Add(3)
-		go func() { defer wg.Done(); m.commits, m.err = gh.Commits(app.Repo, app.Branch, commitLimit) }()
-		go func() { defer wg.Done(); m.builds, bErr = gh.Builds(app.Repo) }()
-		go func() {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			m.current, m.serverErr = vps.Current(ctx, app)
-		}()
-		wg.Wait()
-		if m.err == nil && bErr != nil {
-			m.err = bErr
-		}
-		return m
-	}
+type behindMsg struct {
+	key string
+	n   int
 }
 
-func loadApps(s config.Server) tea.Cmd {
+func (m Model) loadServer(i int, stats bool) tea.Cmd {
+	s := m.servers[i]
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cs, others, err := vps.Status(ctx, s, vps.StatusOpts{Stats: true, All: true})
-		return appsMsg{cs, others, err}
+		ov, err := vps.LoadOverview(ctx, s.Name, s.Server, vps.OverviewOpts{Stats: stats, All: true})
+		return stateMsg{idx: i, st: fleet.State{Server: s, Overview: ov, Err: err}, stats: stats}
 	}
 }
 
-func tick() tea.Cmd {
-	return tea.Tick(10*time.Second, func(time.Time) tea.Msg { return tickMsg{} })
+func behindKey(a *config.App, env, sha string) string {
+	return a.ServerName + "|" + a.Name + "|" + env + "|" + sha
 }
 
-// lineWriter turns streamed output into lineMsgs.
-type lineWriter struct {
-	ch  chan<- string
-	buf []byte
-}
-
-func (w *lineWriter) Write(p []byte) (int, error) {
-	w.buf = append(w.buf, p...)
-	for {
-		i := bytes.IndexByte(w.buf, '\n')
-		if i < 0 {
-			break
-		}
-		w.ch <- string(w.buf[:i])
-		w.buf = w.buf[i+1:]
-	}
-	return len(p), nil
-}
-
-func waitLine(lc <-chan string, dc <-chan error) tea.Cmd {
-	return func() tea.Msg {
-		if l, ok := <-lc; ok {
-			return lineMsg(l)
-		}
-		return doneMsg{<-dc}
-	}
-}
-
-func (m *Model) start(a action) tea.Cmd {
-	m.mode, m.ran, m.lines, m.runErr = modeRunning, a, nil, nil
-	lc, dc := make(chan string, 64), make(chan error, 1)
-	m.lineCh, m.doneCh = lc, dc
-	app := m.app
-	go func() {
-		w := &lineWriter{ch: lc}
-		var err error
-		switch a.kind {
-		case "deploy":
-			err = vps.Deploy(context.Background(), app, a.env, a.sha, w)
-		case "rebuild":
-			fmt.Fprintf(w, "==> Triggering a build of %s on GitHub Actions\n", gh.Short(a.sha))
-			if err = gh.Rebuild(app.Repo, app.Branch, a.sha); err == nil {
-				fmt.Fprintln(w, "==> Build queued. It shows up in the list as ◐ building; deploy once it's ✓ built.")
+func (m Model) fetchBehind(ov *vps.Overview) tea.Cmd {
+	var cmds []tea.Cmd
+	for _, a := range ov.Apps {
+		for env, c := range ov.Deployed(a.Name) {
+			key := behindKey(a, env, c.SHA)
+			if _, ok := m.behind[key]; ok {
+				continue
 			}
+			repo, sha, branch := a.Repo, c.SHA, a.Branch
+			cmds = append(cmds, func() tea.Msg {
+				n, err := gh.Behind(repo, sha, branch)
+				if err != nil {
+					n = -1
+				}
+				return behindMsg{key, n}
+			})
 		}
-		if len(w.buf) > 0 {
-			lc <- string(w.buf)
-		}
-		close(lc)
-		dc <- err
-	}()
-	return tea.Batch(m.spin.Tick, waitLine(lc, dc))
+	}
+	return tea.Batch(cmds...)
 }
 
-// ---- update ----
-
-func (m Model) Init() tea.Cmd { return tea.Batch(load(m.app, false), m.spin.Tick, tick()) }
+func (m Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{m.spin.Tick}
+	for i := range m.servers {
+		cmds = append(cmds, m.loadServer(i, false))
+	}
+	return tea.Batch(cmds...)
+}
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		m.clampScroll()
+		if m.hist != nil {
+			m.hist.update(msg)
+		}
 		return m, nil
 
 	case spinner.TickMsg:
@@ -209,573 +134,292 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, cmd = m.spin.Update(msg)
 		return m, cmd
 
-	case dataMsg:
-		m.loading = false
-		if msg.err != nil && !msg.quiet {
-			m.err = msg.err
+	case stateMsg:
+		// keep the previous overview if only the stats refresh failed
+		if prev, ok := m.states[msg.idx]; !(ok && msg.st.Err != nil && msg.stats && prev.Overview != nil) {
+			m.states[msg.idx] = msg.st
 		}
-		if msg.commits != nil {
-			m.commits, m.err = msg.commits, nil
+		m.loading[msg.idx] = false
+		var cmds []tea.Cmd
+		if msg.st.Err == nil {
+			cmds = append(cmds, m.fetchBehind(msg.st.Overview))
+			if !msg.stats {
+				cmds = append(cmds, m.loadServer(msg.idx, true)) // fill in memory usage
+			}
 		}
-		if msg.builds != nil {
-			m.builds = msg.builds
-		}
-		m.serverErr = msg.serverErr
-		if msg.current != nil {
-			m.current = msg.current
-		}
-		m.clampScroll()
-		return m, nil
-
-	case tickMsg:
-		cmds := []tea.Cmd{tick()}
-		if m.mode == modeList && !m.loading && m.anyBuilding() {
-			cmds = append(cmds, load(m.app, true))
+		if cmd := m.autoRoute(msg.idx); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		return m, tea.Batch(cmds...)
 
-	case lineMsg:
-		m.lines = append(m.lines, string(msg))
-		return m, waitLine(m.lineCh, m.doneCh)
-	case doneMsg:
-		m.mode, m.runErr = modeDone, msg.err
-		return m, load(m.app, true)
-
-	case appsMsg:
-		m.appsLoading, m.apps, m.others, m.appsErr = false, msg.cs, msg.others, msg.err
+	case behindMsg:
+		m.behind[msg.key] = msg.n
 		return m, nil
 
-	case flashMsg:
-		m.flash = string(msg)
+	case backMsg:
+		m.screen, m.hist = scrApps, nil
+		if msg.changed {
+			m.loading[m.srv] = true
+			return m, m.loadServer(m.srv, false)
+		}
 		return m, nil
 
 	case tea.KeyMsg:
-		return m.key(msg)
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		switch m.screen {
+		case scrHistory:
+			if msg.String() == "q" && m.hist.mode == hList {
+				return m, tea.Quit
+			}
+			return m, m.hist.update(msg)
+		case scrApps:
+			return m.keyApps(msg)
+		default:
+			return m.keyServers(msg)
+		}
+	}
+	if m.hist != nil {
+		return m, m.hist.update(msg)
 	}
 	return m, nil
 }
 
-func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	s := k.String()
-	if s == "ctrl+c" {
-		return m, tea.Quit
+// autoRoute opens the cwd repo's app once, if the user hasn't navigated yet.
+func (m *Model) autoRoute(idx int) tea.Cmd {
+	if m.routed || m.repo == "" || m.screen == scrHistory {
+		return nil
 	}
-	switch m.mode {
-	case modeRunning:
-		return m, nil
-
-	case modeDone:
-		if s == "b" && errors.Is(m.runErr, vps.ErrImageMissing) {
-			cmd := m.start(action{kind: "rebuild", sha: m.ran.sha})
-			return m, cmd
-		}
-		m.mode = modeList
-		return m, nil
-
-	case modeConfirm:
-		switch s {
-		case "y", "Y", "enter":
-			m.flash = ""
-			cmd := m.start(m.pending)
-			return m, cmd
-		default:
-			m.mode, m.flash = modeList, "Cancelled"
-		}
-		return m, nil
-
-	case modeChooseEnv:
-		m.mode = modeList
-		env := map[string]string{"s": config.Staging, "p": config.Production}[s]
-		if env == "" {
-			return m, nil
-		}
-		return m.askRedeploy(env)
-
-	case modeApps:
-		switch s {
-		case "esc", "a", "q":
-			m.mode = modeList
-		case "r":
-			m.appsLoading = true
-			return m, loadApps(m.app.Server)
-		}
-		return m, nil
+	apps := fleet.ForRepo([]fleet.State{m.states[idx]}, m.repo)
+	if len(apps) == 0 {
+		return nil
 	}
+	m.routed = true
+	m.srv = idx
+	return m.openHistory(apps[0])
+}
 
-	// modeList
-	m.flash = ""
-	switch s {
+func (m *Model) openHistory(a *config.App) tea.Cmd {
+	m.histSeq++
+	var cur map[string]vps.Container
+	if st, ok := m.states[m.srv]; ok && st.Overview != nil {
+		cur = st.Overview.Deployed(a.Name)
+	}
+	m.hist = newHistory(m.histSeq, a, cur, m.width, m.height)
+	m.screen = scrHistory
+	return m.hist.init()
+}
+
+func (m Model) currentApps() []*config.App {
+	if st, ok := m.states[m.srv]; ok && st.Overview != nil {
+		return st.Overview.Apps
+	}
+	return nil
+}
+
+func (m Model) keyServers(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
 	case "q", "esc":
 		return m, tea.Quit
 	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
-		}
+		m.srvCur = max(0, m.srvCur-1)
 	case "down", "j":
-		if m.cursor < len(m.commits)-1 {
-			m.cursor++
-		}
-	case "g", "home":
-		m.cursor = 0
-	case "G", "end":
-		m.cursor = max(0, len(m.commits)-1)
+		m.srvCur = min(len(m.servers)-1, m.srvCur+1)
+	case "enter", "right", "l":
+		m.routed = true
+		m.srv, m.appCur, m.screen = m.srvCur, 0, scrApps
 	case "r":
-		m.loading = true
-		return m, load(m.app, false)
-	case "a":
-		m.mode, m.appsLoading = modeApps, true
-		return m, loadApps(m.app.Server)
-	case "s":
-		return m.askDeploy(config.Staging)
-	case "p":
-		return m.askDeploy(config.Production)
-	case "P":
-		cur, ok := m.current[config.Staging]
-		if !ok {
-			m.flash = "Nothing on staging to promote"
+		var cmds []tea.Cmd
+		for i := range m.servers {
+			m.loading[i] = true
+			cmds = append(cmds, m.loadServer(i, false))
+		}
+		return m, tea.Batch(cmds...)
+	}
+	return m, nil
+}
+
+func (m Model) keyApps(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	apps := m.currentApps()
+	switch k.String() {
+	case "q":
+		return m, tea.Quit
+	case "esc", "backspace", "left", "h":
+		if len(m.servers) > 1 {
+			m.routed = true
+			m.screen = scrServers
 			return m, nil
 		}
-		return m.confirm(action{kind: "deploy", env: config.Production, sha: cur.SHA,
-			title: fmt.Sprintf("Promote staging (%s) to production?", gh.Short(cur.SHA))})
-	case "R":
-		m.mode = modeChooseEnv
-	case "b":
-		if c, ok := m.selected(); ok {
-			return m.confirm(action{kind: "rebuild", sha: c.SHA, title: fmt.Sprintf("Rebuild image for %s?", c.Short())})
+		if k.String() == "esc" {
+			return m, tea.Quit
+		}
+	case "up", "k":
+		m.appCur = max(0, m.appCur-1)
+	case "down", "j":
+		m.appCur = max(0, min(len(apps)-1, m.appCur+1))
+	case "enter", "right", "l":
+		if m.appCur < len(apps) {
+			m.routed = true
+			cmd := m.openHistory(apps[m.appCur])
+			return m, cmd
 		}
 	case "o":
-		if c, ok := m.selected(); ok {
-			openURL(c.URL)
-		}
-	case "O":
-		if c, ok := m.selected(); ok {
-			if b, ok := m.builds[c.SHA]; ok {
-				openURL(b.URL)
-			}
-		}
+		m.showOthers = !m.showOthers
+	case "r":
+		m.loading[m.srv] = true
+		return m, m.loadServer(m.srv, false)
 	}
-	m.clampScroll()
 	return m, nil
 }
 
-func (m Model) askDeploy(env string) (tea.Model, tea.Cmd) {
-	if _, ok := m.app.Environments[env]; !ok {
-		m.flash = "No " + env + " environment in scarlet.yaml"
-		return m, nil
-	}
-	c, ok := m.selected()
-	if !ok {
-		return m, nil
-	}
-	if cur, ok := m.current[env]; ok && cur.SHA == c.SHA && cur.State == "running" {
-		m.flash = fmt.Sprintf("%s is already on %s. Use R to redeploy.", env, c.Short())
-		return m, nil
-	}
-	b, hasBuild := m.builds[c.SHA]
-	switch {
-	case hasBuild && b.Running():
-		m.flash = c.Short() + " is still building. Try again when it shows ✓"
-		return m, nil
-	case hasBuild && !b.Succeeded():
-		m.flash = "Build of " + c.Short() + " " + b.Conclusion + ". Press b to rebuild, O to open the run."
-		return m, nil
-	}
-	title := fmt.Sprintf("Deploy %s to %s?", c.Short(), env)
-	if !hasBuild || m.expired(c.SHA) {
-		title = fmt.Sprintf("No recent image for %s (it may have expired). Try deploying to %s anyway?", c.Short(), env)
-	}
-	return m.confirm(action{kind: "deploy", env: env, sha: c.SHA, title: title})
-}
-
-func (m Model) askRedeploy(env string) (tea.Model, tea.Cmd) {
-	cur, ok := m.current[env]
-	if !ok {
-		m.flash = "Nothing deployed to " + env + " yet"
-		return m, nil
-	}
-	return m.confirm(action{kind: "deploy", env: env, sha: cur.SHA,
-		title: fmt.Sprintf("Redeploy %s on %s? (recreates the container, picks up env changes)", gh.Short(cur.SHA), env)})
-}
-
-func (m Model) confirm(a action) (tea.Model, tea.Cmd) {
-	m.mode, m.pending = modeConfirm, a
-	return m, nil
-}
-
-func (m Model) selected() (gh.Commit, bool) {
-	if m.cursor < 0 || m.cursor >= len(m.commits) {
-		return gh.Commit{}, false
-	}
-	return m.commits[m.cursor], true
-}
-
-func (m Model) anyBuilding() bool {
-	for _, b := range m.builds {
-		if b.Running() {
-			return true
-		}
-	}
-	return false
-}
-
-// expired approximates GHCR retention: only the newest N successful builds keep images.
-func (m Model) expired(sha string) bool {
-	n := 0
-	for _, c := range m.commits {
-		if b, ok := m.builds[c.SHA]; ok && b.Succeeded() {
-			n++
-		}
-		if c.SHA == sha {
-			return n > m.app.Retention
-		}
-	}
-	return false
-}
-
-func (m *Model) listHeight() int {
-	h := m.height - 8 - len(m.app.Environments)
-	if h < 3 {
-		h = 3
-	}
-	return h
-}
-
-func (m *Model) clampScroll() {
-	h := m.listHeight()
-	if m.cursor < m.offset {
-		m.offset = m.cursor
-	}
-	if m.cursor >= m.offset+h {
-		m.offset = m.cursor - h + 1
-	}
-	if m.offset < 0 {
-		m.offset = 0
-	}
-}
-
-func openURL(u string) {
-	if u == "" {
-		return
-	}
-	cmd := "xdg-open"
-	if runtime.GOOS == "darwin" {
-		cmd = "open"
-	}
-	_ = exec.Command(cmd, u).Start()
-}
-
-// ---- view ----
-
-var (
-	cAccent  = lipgloss.Color("204")
-	cDim     = lipgloss.Color("8")
-	cGreen   = lipgloss.Color("10")
-	cRed     = lipgloss.Color("9")
-	cYellow  = lipgloss.Color("11")
-	cBlue    = lipgloss.Color("12")
-	cMagenta = lipgloss.Color("13")
-
-	sTitle   = lipgloss.NewStyle().Bold(true).Foreground(cAccent)
-	sDim     = lipgloss.NewStyle().Foreground(cDim)
-	sSHA     = lipgloss.NewStyle().Foreground(cYellow)
-	sSel     = lipgloss.NewStyle().Bold(true)
-	sGreen   = lipgloss.NewStyle().Foreground(cGreen)
-	sRed     = lipgloss.NewStyle().Foreground(cRed)
-	sYellow  = lipgloss.NewStyle().Foreground(cYellow)
-	sStaging = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(cBlue).Padding(0, 1)
-	sProd    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(cMagenta).Padding(0, 1)
-	sOther   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(cDim).Padding(0, 1)
-	sBox     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(cDim).Padding(0, 1)
-)
-
-func envBadge(env string) string {
-	switch env {
-	case config.Staging:
-		return sStaging.Render("STAGING")
-	case config.Production:
-		return sProd.Render("PROD")
-	}
-	return sOther.Render(strings.ToUpper(env))
-}
+// ---- views ----
 
 func (m Model) View() string {
 	if m.width == 0 {
 		return ""
 	}
-	switch m.mode {
-	case modeRunning, modeDone:
-		return m.viewRun()
-	case modeApps:
+	switch m.screen {
+	case scrHistory:
+		return m.hist.view(m.spin.View())
+	case scrApps:
 		return m.viewApps()
 	}
-	return m.viewList()
+	return m.viewServers()
 }
 
-func (m Model) header() string {
+func (m Model) viewServers() string {
 	var b strings.Builder
-	b.WriteString(sTitle.Render("scarlet") + "  " + sSel.Render(m.app.Name) + sDim.Render("  "+m.app.Repo+" · "+m.app.Server.String()))
-	if m.loading {
-		b.WriteString("  " + m.spin.View())
-	}
-	b.WriteString("\n\n")
-	for _, env := range m.app.EnvNames() {
-		e := m.app.Environments[env]
-		where := e.Domain
-		if where == "" {
-			where = fmt.Sprintf("%s:%d", m.app.Server.Host, e.HostPort)
-		}
-		line := fmt.Sprintf("%-12s", env)
-		if c, ok := m.current[env]; ok {
-			state := sGreen.Render("●")
-			if c.State != "running" {
-				state = sRed.Render("●")
-			}
-			msg := ""
-			for _, cm := range m.commits {
-				if cm.SHA == c.SHA {
-					msg = cm.Message
-				}
-			}
-			line += state + " " + sSHA.Render(gh.Short(c.SHA)) + "  " + pad(truncate(msg, 40), 40) +
-				sDim.Render("  "+ago(c.DeployedAt)+" · "+where)
-		} else if m.serverErr != nil {
-			line += sRed.Render("server unreachable")
-		} else if !m.loading {
-			line += sDim.Render("○ not deployed · " + where)
-		}
-		b.WriteString(" " + line + "\n")
-	}
-	return b.String()
-}
-
-func (m Model) viewList() string {
-	var b strings.Builder
-	b.WriteString(m.header())
-	b.WriteString("\n")
-
-	if m.err != nil {
-		b.WriteString(sRed.Render(" "+m.err.Error()) + "\n")
-	}
-
-	deployed := map[string][]string{}
-	for env, c := range m.current {
-		deployed[c.SHA] = append(deployed[c.SHA], env)
-	}
-
-	h := m.listHeight()
-	end := min(len(m.commits), m.offset+h)
-	// fixed columns (cursor, sha, build, author, age) + room for env badges
-	msgW := max(10, m.width-42-18)
-	for i := m.offset; i < end; i++ {
-		c := m.commits[i]
+	b.WriteString(sTitle.Render("scarlet") + sDim.Render(" › servers") + "\n\n")
+	for i, s := range m.servers {
 		cur := "  "
-		msg := truncate(c.Message, msgW)
-		if i == m.cursor {
-			cur = sTitle.Render("› ")
-			msg = sSel.Render(msg)
+		name := pad(s.Name, 16)
+		if i == m.srvCur {
+			cur, name = sTitle.Render("› "), sSel.Render(name)
 		}
-		row := cur + sSHA.Render(c.Short()) + "  " + m.buildBadge(c.SHA) + "  " + pad(msg, msgW) +
-			sDim.Render(fmt.Sprintf("  %-12s %4s", truncate(c.Author, 12), ago(c.Date)))
-		for _, env := range []string{config.Staging, config.Production} {
-			for _, e := range deployed[c.SHA] {
-				if e == env {
-					row += " " + envBadge(env)
+		info := ""
+		st, ok := m.states[i]
+		switch {
+		case !ok:
+			info = m.spin.View()
+		case st.Err != nil:
+			info = sRed.Render("unreachable: " + truncate(st.Err.Error(), 60))
+		case st.Overview.NotSetUp:
+			info = sYellow.Render("not set up. Run `scarlet server setup " + s.Name + "`")
+		default:
+			running := 0
+			for _, c := range st.Overview.Containers {
+				if c.Running() {
+					running++
 				}
 			}
+			info = plural(len(st.Overview.Apps), "app") + sDim.Render(" · ") + fmt.Sprintf("%d running", running)
 		}
-		b.WriteString(row + "\n")
+		b.WriteString(cur + name + sDim.Render(pad(s.Server.String(), 26)) + info + "\n")
 	}
-	for i := end - m.offset; i < h; i++ {
-		b.WriteString("\n")
-	}
-
-	b.WriteString("\n")
-	switch m.mode {
-	case modeConfirm:
-		b.WriteString(" " + sYellow.Render(m.pending.title) + sDim.Render("  [y/N]"))
-	case modeChooseEnv:
-		b.WriteString(" " + sYellow.Render("Redeploy which environment?") + sDim.Render("  [s]taging  [p]roduction  (esc to cancel)"))
-	default:
-		if m.flash != "" {
-			b.WriteString(" " + sYellow.Render(m.flash))
-		} else if m.serverErr != nil {
-			b.WriteString(" " + sRed.Render("server: "+m.serverErr.Error()))
-		}
-	}
-	b.WriteString("\n")
-	b.WriteString(sDim.Render(truncate(" ↑↓ move · s staging · p prod · P promote · R redeploy · b rebuild · a apps · o/O open · r refresh · q quit", m.width)))
+	b.WriteString("\n" + sDim.Render(" enter open · r refresh · q quit"))
 	return b.String()
 }
 
-func (m Model) buildBadge(sha string) string {
-	b, ok := m.builds[sha]
-	switch {
-	case !ok:
-		return sDim.Render(pad("· none", 10))
-	case b.Running():
-		return sYellow.Render(pad("◐ building", 10))
-	case b.Succeeded() && m.expired(sha):
-		return sDim.Render(pad("○ expired", 10))
-	case b.Succeeded():
-		return sGreen.Render(pad("✓ built", 10))
-	case b.Conclusion == "cancelled":
-		return sDim.Render(pad("⊘ cancelled", 10))
-	default:
-		return sRed.Render(pad("✗ failed", 10))
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
 	}
-}
-
-func (m Model) viewRun() string {
-	var b strings.Builder
-	b.WriteString(m.header() + "\n")
-	title := m.ran.title
-	if m.ran.kind == "deploy" {
-		title = fmt.Sprintf("Deploying %s → %s", gh.Short(m.ran.sha), m.ran.env)
-	} else if m.ran.kind == "rebuild" {
-		title = "Rebuilding " + gh.Short(m.ran.sha)
-	}
-	if m.mode == modeRunning {
-		b.WriteString(" " + m.spin.View() + " " + sSel.Render(title) + "\n\n")
-	} else if m.runErr != nil {
-		b.WriteString(" " + sRed.Render("✗ "+title+" failed") + "\n\n")
-	} else {
-		b.WriteString(" " + sGreen.Render("✓ "+title+" done") + "\n\n")
-	}
-
-	n := max(3, m.height-12-len(m.app.Environments))
-	lines := m.lines
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	var out []string
-	for _, l := range lines {
-		l = truncate(l, m.width-8)
-		switch {
-		case strings.HasPrefix(l, "!! "):
-			l = sRed.Render(l)
-		case strings.HasPrefix(l, "==> "):
-			l = sDim.Render("==> ") + strings.TrimPrefix(l, "==> ")
-		default:
-			l = sDim.Render(l)
-		}
-		out = append(out, l)
-	}
-	if len(out) == 0 {
-		out = []string{sDim.Render("connecting…")}
-	}
-	b.WriteString(sBox.Width(max(20, m.width-4)).Render(strings.Join(out, "\n")) + "\n\n")
-
-	if m.mode == modeDone {
-		if m.runErr != nil {
-			b.WriteString(" " + sRed.Render(m.runErr.Error()) + "\n")
-		}
-		hint := " press any key to go back"
-		if errors.Is(m.runErr, vps.ErrImageMissing) {
-			hint = " b rebuild this commit · any other key to go back"
-		}
-		b.WriteString(sDim.Render(hint))
-	}
-	return b.String()
+	return fmt.Sprintf("%d %ss", n, word)
 }
 
 func (m Model) viewApps() string {
 	var b strings.Builder
-	b.WriteString(sTitle.Render("scarlet") + "  " + sSel.Render("apps on "+m.app.Server.String()))
-	if m.appsLoading {
+	s := m.servers[m.srv]
+	b.WriteString(sTitle.Render("scarlet") + sDim.Render(" › ") + sSel.Render(s.Name) + sDim.Render("  "+s.Server.String()))
+	if m.loading[m.srv] {
 		b.WriteString("  " + m.spin.View())
 	}
 	b.WriteString("\n\n")
-	if m.appsErr != nil {
-		b.WriteString(sRed.Render(" "+m.appsErr.Error()) + "\n")
+
+	st, ok := m.states[m.srv]
+	switch {
+	case !ok:
+		return b.String()
+	case st.Err != nil:
+		b.WriteString(sRed.Render(" Can't reach "+s.Name+": "+st.Err.Error()) + "\n")
+		return b.String() + "\n" + sDim.Render(" r retry · q quit")
+	case st.Overview.NotSetUp:
+		b.WriteString(sYellow.Render(" This server isn't set up for scarlet yet. Run: scarlet server setup "+s.Name) + "\n\n")
 	}
-	b.WriteString(AppsTable(m.apps, m.others, true))
-	b.WriteString("\n" + sDim.Render(" r refresh · esc back"))
+	ov := st.Overview
+
+	nameW := 20
+	colW := max(24, (m.width-nameW-5)/2)
+	b.WriteString(sDim.Render("   "+pad("APP", nameW)+pad("STAGING", colW+1)+"PRODUCTION") + "\n")
+	if len(ov.Apps) == 0 {
+		b.WriteString(sDim.Render("   No apps yet. cd into a project and run `scarlet init`.") + "\n")
+	}
+	for i, a := range ov.Apps {
+		dep := ov.Deployed(a.Name)
+		cur, name := "  ", pad(truncate(a.Name, nameW-1), nameW)
+		if i == m.appCur {
+			cur, name = sTitle.Render("› "), sSel.Render(name)
+		}
+		line1 := cur + " " + name
+		line2 := "   " + sDim.Render(pad(truncate(a.Repo, nameW-1), nameW))
+		staging, hasStaging := dep[config.Staging]
+		for _, env := range []string{config.Staging, config.Production} {
+			if _, ok := a.Environments[env]; !ok {
+				line1 += pad(sDim.Render("—"), colW+1)
+				line2 += pad("", colW+1)
+				continue
+			}
+			c, ok := dep[env]
+			if !ok {
+				line1 += pad(sDim.Render("○ not deployed"), colW+1)
+				line2 += pad("", colW+1)
+				continue
+			}
+			behind := -1
+			if n, ok := m.behind[behindKey(a, env, c.SHA)]; ok {
+				behind = n
+			}
+			same := env == config.Production && hasStaging && staging.SHA == c.SHA
+			meta := deployMeta(c, behind, same)
+			if mem, _, _ := strings.Cut(c.Mem, " /"); mem != "" {
+				meta += sDim.Render(" · " + mem)
+			}
+			line1 += pad(dot(c.Running())+" "+truncate(deployTitle(c), colW-3), colW+1)
+			line2 += pad("  "+truncateStyled(meta, colW-3), colW+1)
+		}
+		b.WriteString(line1 + "\n" + line2 + "\n")
+	}
+	for _, e := range ov.BadConfigs {
+		b.WriteString(sRed.Render("   bad app.yaml: "+e) + "\n")
+	}
+
+	if n := len(ov.Others); n > 0 {
+		b.WriteString("\n")
+		if m.showOthers {
+			b.WriteString(sDim.Render("   OTHER CONTAINERS (not managed by scarlet)") + "\n")
+			for _, o := range ov.Others {
+				mem, _, _ := strings.Cut(o.Mem, " /")
+				b.WriteString("   " + dot(o.State == "running") + " " + pad(truncate(o.Name, 28), 29) +
+					sDim.Render(pad(truncate(o.Image, 30), 31)+truncate(o.Status, 24)+"  "+mem) + "\n")
+			}
+		} else {
+			b.WriteString(sDim.Render(fmt.Sprintf("   + %s on this server not managed by scarlet (o to show)", plural(n, "other container"))) + "\n")
+		}
+	}
+
+	back := "esc quit"
+	if len(m.servers) > 1 {
+		back = "esc servers"
+	}
+	b.WriteString("\n" + sDim.Render(" enter open · o other containers · r refresh · "+back+" · q quit"))
 	return b.String()
 }
 
-// AppsTable renders containers for both the TUI and `scarlet apps`.
-func AppsTable(cs []vps.Container, others []vps.Other, stats bool) string {
-	var b strings.Builder
-	head := fmt.Sprintf(" %-20s %-11s %-8s %-22s %-32s", "APP", "ENV", "COMMIT", "STATUS", "URL")
-	if stats {
-		head += fmt.Sprintf(" %-7s %s", "CPU", "MEM")
-	}
-	b.WriteString(sDim.Render(head) + "\n")
-	if len(cs) == 0 {
-		b.WriteString(sDim.Render(" no scarlet apps deployed yet") + "\n")
-	}
-	for _, c := range cs {
-		url := c.Domain
-		if url != "" {
-			url = "https://" + url
-		} else if c.HostPort != "" {
-			url = ":" + c.HostPort
-		}
-		dot := sGreen.Render("●")
-		if c.State != "running" {
-			dot = sRed.Render("●")
-		}
-		line := fmt.Sprintf(" %-20s %-11s %s %s %-22s %-32s", truncate(c.App, 20), c.Env,
-			sSHA.Render(pad(gh.Short(c.SHA), 7)), dot, truncate(c.Status, 20), truncate(url, 32))
-		if stats {
-			line += fmt.Sprintf(" %-7s %s", c.CPU, c.Mem)
-		}
-		b.WriteString(line + "\n")
-	}
-	if len(others) > 0 {
-		b.WriteString("\n" + sDim.Render(" other containers") + "\n")
-		for _, o := range others {
-			dot := sGreen.Render("●")
-			if o.State != "running" {
-				dot = sRed.Render("●")
-			}
-			line := fmt.Sprintf(" %-20s %-28s %s %-22s", truncate(o.Name, 20), truncate(o.Image, 28), dot, truncate(o.Status, 20))
-			if stats {
-				line += fmt.Sprintf(" %-7s %s", o.CPU, o.Mem)
-			}
-			b.WriteString(line + "\n")
-		}
-	}
-	return b.String()
-}
-
-// ---- helpers ----
-
-func truncate(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
+// truncateStyled shortens text that may contain ANSI styles.
+func truncateStyled(s string, n int) string {
 	if lipgloss.Width(s) <= n {
 		return s
 	}
-	r := []rune(s)
-	for len(r) > 0 && lipgloss.Width(string(r)) > n-1 {
-		r = r[:len(r)-1]
-	}
-	return string(r) + "…"
-}
-
-func pad(s string, n int) string {
-	if w := lipgloss.Width(s); w < n {
-		return s + strings.Repeat(" ", n-w)
-	}
-	return s
-}
-
-func ago(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	case d < 30*24*time.Hour:
-		return fmt.Sprintf("%dd", int(d.Hours()/24))
-	}
-	return t.Format("Jan 2")
+	return lipgloss.NewStyle().MaxWidth(n).Render(s)
 }

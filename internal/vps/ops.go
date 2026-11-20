@@ -5,9 +5,10 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"io"
 	"os"
-	"os/user"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -26,10 +27,19 @@ var (
 	statusScript string
 	//go:embed scripts/logs.sh
 	logsScript string
+	//go:embed scripts/apps.sh
+	appsScript string
+	//go:embed scripts/remove.sh
+	removeScript string
 )
 
 // ErrImageMissing means the registry has no image for the requested commit.
 var ErrImageMissing = errors.New("image not found in registry")
+
+// BusyError means someone else is deploying the same app/env.
+type BusyError struct{ Msg string }
+
+func (e *BusyError) Error() string { return e.Msg }
 
 // Facts describes a server's readiness.
 type Facts map[string]string
@@ -63,33 +73,134 @@ func RegistryLogin(ctx context.Context, s config.Server, ghUser, token string) e
 	return err
 }
 
+// ---- apps ----
+
+func appDir(app string) string { return Root + "/apps/" + app }
+
+// SaveApp writes app.yaml to the app's server.
+func SaveApp(ctx context.Context, app *config.App) error {
+	b, err := app.Marshal()
+	if err != nil {
+		return err
+	}
+	return Upload(ctx, app.Server, appDir(app.Name)+"/app.yaml", b, 0o644)
+}
+
+// RemoveApp deletes everything scarlet has for app on its server.
+func RemoveApp(ctx context.Context, app *config.App, w io.Writer) error {
+	return Stream(ctx, app.Server, buildScript(map[string]string{"APP": app.Name, "IMAGE": app.Image}, removeScript), w)
+}
+
+// Overview is everything on one server: app configs plus containers.
+type Overview struct {
+	Apps       []*config.App
+	Containers []Container
+	Others     []Other
+	NotSetUp   bool
+	BadConfigs []string
+}
+
+// Deployed returns env -> container for one app.
+func (o *Overview) Deployed(app string) map[string]Container {
+	return byEnv(o.Containers, app)
+}
+
+func (o *Overview) App(name string) *config.App {
+	for _, a := range o.Apps {
+		if a.Name == name {
+			return a
+		}
+	}
+	return nil
+}
+
+type OverviewOpts struct {
+	Stats bool
+	All   bool // include non-scarlet containers
+}
+
+// LoadOverview fetches app configs and containers in a single ssh round trip.
+func LoadOverview(ctx context.Context, name string, s config.Server, o OverviewOpts) (*Overview, error) {
+	vars := map[string]string{"APP": "", "STATS": b01(o.Stats), "ALL": b01(o.All)}
+	out, err := Run(ctx, s, buildScript(vars, appsScript+"\n"+statusScript))
+	if err != nil {
+		return nil, err
+	}
+	ov := &Overview{}
+	var rest strings.Builder
+	var cur *strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case line == "@@NOSETUP":
+			ov.NotSetUp = true
+		case line == "@@APP":
+			cur = &strings.Builder{}
+		case line == "@@END" && cur != nil:
+			a, err := config.ParseApp([]byte(cur.String()))
+			if err != nil {
+				ov.BadConfigs = append(ov.BadConfigs, err.Error())
+			} else {
+				a.Server, a.ServerName = s, name
+				ov.Apps = append(ov.Apps, a)
+			}
+			cur = nil
+		case cur != nil:
+			cur.WriteString(line + "\n")
+		default:
+			rest.WriteString(line + "\n")
+		}
+	}
+	ov.Containers, ov.Others = parseStatus(rest.String())
+	return ov, nil
+}
+
+// ---- deploy ----
+
+type DeployRequest struct {
+	Env     string
+	SHA     string
+	Message string // commit subject, shown in status views
+	Actor   string // who is deploying (GitHub login)
+}
+
 // Deploy rolls out image:sha to env, streaming progress to w.
-func Deploy(ctx context.Context, app *config.App, env, sha string, w io.Writer) error {
-	e, err := app.Env(env)
+func Deploy(ctx context.Context, app *config.App, d DeployRequest, w io.Writer) error {
+	e, err := app.Env(d.Env)
 	if err != nil {
 		return err
 	}
 	vars := map[string]string{
 		"APP":       app.Name,
-		"ENV_NAME":  env,
+		"ENV_NAME":  d.Env,
 		"IMAGE":     app.Image,
-		"SHA":       sha,
+		"SHA":       d.SHA,
 		"PORT":      strconv.Itoa(app.Port),
 		"DOMAIN":    e.Domain,
 		"HOST_PORT": "",
 		"HEALTH":    app.Healthcheck,
-		"ACTOR":     actor(),
+		"ACTOR":     oneLine(d.Actor, 40),
+		"MESSAGE":   oneLine(d.Message, 100),
+	}
+	if vars["ACTOR"] == "" {
+		vars["ACTOR"] = "unknown"
 	}
 	if e.Domain == "" && e.HostPort != 0 {
 		vars["HOST_PORT"] = strconv.Itoa(e.HostPort)
 	}
 	err = Stream(ctx, app.Server, buildScript(vars, deployScript), w)
 	var ee *ExitError
-	if errors.As(err, &ee) && ee.Code == 3 {
-		return ErrImageMissing
+	if errors.As(err, &ee) {
+		switch ee.Code {
+		case 3:
+			return ErrImageMissing
+		case 4:
+			return &BusyError{Msg: ee.Stderr}
+		}
 	}
 	return err
 }
+
+// ---- status ----
 
 // Container is one scarlet-managed container.
 type Container struct {
@@ -98,35 +209,20 @@ type Container struct {
 	Domain, HostPort string
 	DeployedAt       time.Time
 	DeployedBy       string
+	Message          string
 	Name             string
 	CPU, Mem         string
 }
 
-// Other is a non-scarlet container (shown with --all).
+func (c Container) Running() bool { return c.State == "running" }
+
+// Other is a non-scarlet container.
 type Other struct {
 	Name, Image, State, Status, Ports string
 	CPU, Mem                          string
 }
 
-type StatusOpts struct {
-	App   string // empty = every app on the server
-	Stats bool
-	All   bool
-}
-
-func Status(ctx context.Context, s config.Server, o StatusOpts) ([]Container, []Other, error) {
-	b := func(v bool) string {
-		if v {
-			return "1"
-		}
-		return "0"
-	}
-	out, err := Run(ctx, s, buildScript(map[string]string{
-		"APP": o.App, "STATS": b(o.Stats), "ALL": b(o.All),
-	}, statusScript))
-	if err != nil {
-		return nil, nil, err
-	}
+func parseStatus(out string) ([]Container, []Other) {
 	var cs []Container
 	var others []Other
 	type stat struct{ cpu, mem string }
@@ -137,8 +233,12 @@ func Status(ctx context.Context, s config.Server, o StatusOpts) ([]Container, []
 		switch {
 		case f[0] == "C" && len(f) >= 11:
 			at, _ := time.Parse(time.RFC3339, f[8])
-			cs = append(cs, Container{App: f[1], Env: f[2], SHA: f[3], State: f[4], Status: f[5],
-				Domain: f[6], HostPort: f[7], DeployedAt: at, DeployedBy: f[9], Name: f[10]})
+			c := Container{App: f[1], Env: f[2], SHA: f[3], State: f[4], Status: f[5],
+				Domain: f[6], HostPort: f[7], DeployedAt: at, DeployedBy: f[9], Name: f[10]}
+			if len(f) >= 12 {
+				c.Message = f[11]
+			}
+			cs = append(cs, c)
 		case f[0] == "S" && len(f) >= 4:
 			stats[f[1]] = stat{f[2], f[3]}
 		case f[0] == "O" && len(f) >= 7:
@@ -154,29 +254,37 @@ func Status(ctx context.Context, s config.Server, o StatusOpts) ([]Container, []
 	for i := range others {
 		others[i].CPU, others[i].Mem = stats[others[i].Name].cpu, stats[others[i].Name].mem
 	}
-	return cs, others, nil
+	return cs, others
+}
+
+func byEnv(cs []Container, app string) map[string]Container {
+	m := map[string]Container{}
+	for _, c := range cs {
+		if c.App != app {
+			continue
+		}
+		if prev, ok := m[c.Env]; !ok || (!prev.Running() && c.Running()) {
+			m[c.Env] = c
+		}
+	}
+	return m
 }
 
 // Current returns env -> running container for app.
 func Current(ctx context.Context, app *config.App) (map[string]Container, error) {
-	cs, _, err := Status(ctx, app.Server, StatusOpts{App: app.Name})
+	out, err := Run(ctx, app.Server, buildScript(map[string]string{"APP": app.Name, "STATS": "0", "ALL": "0"}, statusScript))
 	if err != nil {
 		return nil, err
 	}
-	m := map[string]Container{}
-	for _, c := range cs {
-		if prev, ok := m[c.Env]; !ok || (prev.State != "running" && c.State == "running") {
-			m[c.Env] = c
-		}
-	}
-	return m, nil
+	cs, _ := parseStatus(out)
+	return byEnv(cs, app.Name), nil
 }
 
 // HistoryEntry is one past deploy.
 type HistoryEntry struct {
-	At         time.Time
-	Env, SHA   string
-	DeployedBy string
+	At                  time.Time
+	Env, SHA            string
+	DeployedBy, Message string
 }
 
 // History returns deploys of app (newest first), optionally filtered by env.
@@ -188,7 +296,10 @@ func History(ctx context.Context, app *config.App, env string) ([]HistoryEntry, 
 	}
 	var hs []HistoryEntry
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		f := strings.Fields(line)
+		f := strings.Split(line, "\t")
+		if len(f) < 3 {
+			f = strings.Fields(line)
+		}
 		if len(f) < 3 || (env != "" && f[1] != env) {
 			continue
 		}
@@ -197,6 +308,9 @@ func History(ctx context.Context, app *config.App, env string) ([]HistoryEntry, 
 		if len(f) > 3 {
 			h.DeployedBy = f[3]
 		}
+		if len(f) > 4 {
+			h.Message = f[4]
+		}
 		hs = append([]HistoryEntry{h}, hs...)
 	}
 	return hs, nil
@@ -204,12 +318,8 @@ func History(ctx context.Context, app *config.App, env string) ([]HistoryEntry, 
 
 // Logs prints (or follows) the container logs of app/env.
 func Logs(app *config.App, env string, tail int, follow bool) error {
-	f := "0"
-	if follow {
-		f = "1"
-	}
 	script := buildScript(map[string]string{
-		"APP": app.Name, "ENV_NAME": env, "TAIL": strconv.Itoa(tail), "FOLLOW": f,
+		"APP": app.Name, "ENV_NAME": env, "TAIL": strconv.Itoa(tail), "FOLLOW": b01(follow),
 	}, logsScript)
 	if follow {
 		return Interactive(app.Server, script)
@@ -218,9 +328,7 @@ func Logs(app *config.App, env string, tail int, follow bool) error {
 }
 
 // EnvFilePath is where an environment's variables live on the server.
-func EnvFilePath(app, env string) string {
-	return Root + "/apps/" + app + "/" + env + ".env"
-}
+func EnvFilePath(app, env string) string { return appDir(app) + "/" + env + ".env" }
 
 func PushEnv(ctx context.Context, app *config.App, env string, content []byte) error {
 	return Upload(ctx, app.Server, EnvFilePath(app.Name, env), content, 0o600)
@@ -230,9 +338,27 @@ func PullEnv(ctx context.Context, app *config.App, env string) (string, error) {
 	return Run(ctx, app.Server, "cat "+Quote(EnvFilePath(app.Name, env))+" 2>/dev/null || true\n")
 }
 
-func actor() string {
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		return strings.ReplaceAll(u.Username, " ", "_")
+func b01(v bool) string {
+	if v {
+		return "1"
 	}
-	return "unknown"
+	return "0"
+}
+
+// oneLine makes s safe for a Docker label / tab-separated log line.
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max-1]) + "…"
+	}
+	return s
+}
+
+// LogsCommand returns an ssh command that follows app/env's logs on a TTY
+// (the TUI hands the terminal to it until ctrl+c).
+func LogsCommand(app *config.App, env string, tail int) *exec.Cmd {
+	remote := fmt.Sprintf(`c=$(docker ps -q --filter label=scarlet.app=%s --filter label=scarlet.env=%s | head -1); `+
+		`if [ -z "$c" ]; then echo "nothing running"; sleep 2; exit 1; fi; docker logs -f --tail %d "$c"`,
+		Quote(app.Name), Quote(env), tail)
+	return exec.Command("ssh", append(sshArgs(app.Server, true), remote)...)
 }

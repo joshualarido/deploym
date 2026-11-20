@@ -104,16 +104,26 @@ func TestE2EDeploy(t *testing.T) {
 	buildImage(t, imgDir, "bad", `["sh","-c","echo boom; exit 1"]`)
 
 	app := &config.App{
-		Name: "e2e", Image: reg, Port: 3000, Healthcheck: "/",
+		Name: "e2e", Repo: "acme/e2e", Image: reg, Port: 3000, Healthcheck: "/",
 		Environments: map[string]config.Environment{
 			config.Staging:    {Domain: "staging.e2e.localhost"},
 			config.Production: {HostPort: 18080},
 		},
 	}
 	ctx := context.Background()
+	os.WriteFile(filepath.Join(root, ".version"), []byte("1\n"), 0o644)
+	if err := SaveApp(ctx, app); err != nil {
+		t.Fatalf("save app: %v", err)
+	}
+	if err := PushEnv(ctx, app, config.Staging, []byte("GREETING=hi 'there'\n")); err != nil {
+		t.Fatalf("push env: %v", err)
+	}
+	if got, _ := PullEnv(ctx, app, config.Staging); got != "GREETING=hi 'there'\n" {
+		t.Fatalf("env roundtrip = %q", got)
+	}
 	deploy := func(env, tag string) (string, error) {
 		var buf bytes.Buffer
-		err := Deploy(ctx, app, env, sha(tag), &buf)
+		err := Deploy(ctx, app, DeployRequest{Env: env, SHA: sha(tag), Message: "release " + tag, Actor: "tester"}, &buf)
 		t.Logf("deploy %s %s:\n%s", env, tag, buf.String())
 		return buf.String(), err
 	}
@@ -199,8 +209,40 @@ func TestE2EDeploy(t *testing.T) {
 	if len(hist) != 3 || hist[0].SHA != sha("v2") || hist[2].SHA != sha("v1") {
 		t.Fatalf("staging history = %+v", hist)
 	}
-	cs, _, err := Status(ctx, config.Server{}, StatusOpts{Stats: true})
-	if err != nil || len(cs) != 2 || cs[0].Mem == "" {
-		t.Fatalf("status = %+v, %v", cs, err)
+	if hist[0].Message != "release v2" || hist[0].DeployedBy != "tester" {
+		t.Fatalf("history entry = %+v", hist[0])
+	}
+
+	// 8. overview: app.yaml + containers in one call
+	ov, err := LoadOverview(ctx, "local", config.Server{}, OverviewOpts{Stats: true, All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.NotSetUp || len(ov.Apps) != 1 || ov.Apps[0].Name != "e2e" || ov.Apps[0].ServerName != "local" {
+		t.Fatalf("overview apps = %+v (notsetup=%v, bad=%v)", ov.Apps, ov.NotSetUp, ov.BadConfigs)
+	}
+	dep := ov.Deployed("e2e")
+	if dep[config.Staging].Message != "release v2" || dep[config.Staging].Mem == "" {
+		t.Fatalf("deployed staging = %+v", dep[config.Staging])
+	}
+	for _, o := range ov.Others {
+		if strings.HasPrefix(o.Name, "scarlet-e2e-staging") {
+			t.Fatalf("scarlet container listed as other: %+v", o)
+		}
+	}
+
+	// 9. remove the app entirely
+	var buf bytes.Buffer
+	if err := RemoveApp(ctx, app, &buf); err != nil {
+		t.Fatalf("remove: %v\n%s", err, buf.String())
+	}
+	if n := len(running(t, config.Staging)) + len(running(t, config.Production)); n != 0 {
+		t.Fatalf("%d containers left after remove", n)
+	}
+	if _, err := os.Stat(filepath.Join(root, "apps", "e2e")); !os.IsNotExist(err) {
+		t.Fatalf("app dir still exists")
+	}
+	if _, err := os.Stat(filepath.Join(root, "caddy", "sites", "e2e.staging.caddy")); !os.IsNotExist(err) {
+		t.Fatalf("caddy site still exists")
 	}
 }
