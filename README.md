@@ -43,7 +43,7 @@ After that, `scarlet update` installs new releases. To build from source instead
 3. Run `scarlet doctor`. It checks your tools and every server, and prints the fix for anything that's off.
 4. Run `scarlet`.
 
-App config lives on the servers, so you see the same apps and history as everyone else. Deploys are credited to your GitHub login. Docker on your own machine is optional: `scarlet init` only uses it to test a build before pushing.
+App config lives on the servers, so you see the same apps and history as everyone else. Deploys are credited to your GitHub login. Docker on your own machine is optional: it's only needed for `scarlet check`.
 
 If you log in to a server as a different Linux user than whoever set it up, `doctor` may report that your user can't run docker or isn't logged in to ghcr.io. It tells you how to fix both.
 
@@ -56,7 +56,54 @@ cd my-app
 scarlet init
 ```
 
-It asks which server to use (and prepares it if needed). Then it asks for the app name, port, health check, staging/production domains and optional env files. If the repo has `staging.env` / `production.env` (or `.env.staging` / `.env.production`), it offers to upload those; a plain `.env` is never picked up automatically. It saves the config on the server, writes `.github/workflows/scarlet.yml`, and offers to commit and push it, which starts the first build. Re-running `init` updates the existing app.
+It asks which server to use (and prepares it if needed). Then it asks for the app name, port, health check, volumes, a release command, staging/production domains (optionally a path on a shared domain) and optional env files. Before saving anything it offers to run `scarlet check` with those answers. If the repo has `staging.env` / `production.env` (or `.env.staging` / `.env.production`), it offers to upload those; a plain `.env` is never picked up automatically. It saves the config on the server, writes `.github/workflows/scarlet.yml`, and offers to commit and push it, which starts the first build. Re-running `init` updates the existing app.
+
+### Making a project deployable
+
+An image works with scarlet when it:
+
+1. listens on the app's port (scarlet sets `PORT` to it) on all interfaces,
+2. answers the health path with 2xx/3xx once it's ready,
+3. stops within 10 seconds of SIGTERM (exec-form `CMD`),
+4. keeps data that must survive a deploy in a declared volume,
+5. runs migrations as the release command, not at startup,
+6. is the same image in staging and production (per-environment values come from env vars at runtime),
+7. is a production build, not a dev server.
+
+`scarlet check` proves it. It builds the image with local Docker and runs it the way a deploy would (same `PORT`, env file, volumes and release command), then reports each check with a hint:
+
+```
+$ scarlet check --health /health --volume data:/app/data --release 'npx prisma migrate deploy'
+ ✓ dev-server Runs a production command: node dist/src/index.js
+ ✓ state      No data written outside declared volumes (that scarlet can see)
+ ✓ build      Image builds
+ ✗ release    The release command `npx prisma migrate deploy` failed:
+   Error: Could not find Prisma Schema that is required for this command.
+   → Make sure the tool it calls and its files (e.g. migrations) are in the runtime image.
+```
+
+It also flags dev servers (including through npm scripts), SQLite files outside volumes, migrations with no release command, URLs baked in at build time, an app listening on the wrong port or only on localhost, and Vite-style Host checks that would reject the real domain. Inside a set-up repo it uses the app's config from the server; flags override it. `--json` gives the same report to scripts and agents, and the exit status is 1 when anything fails.
+
+**Let an agent do the fixing.** `scarlet skill install` installs a skill (in `~/.claude/skills`, `--project` for the repo) that teaches a coding agent this contract and the check → fix → check loop. Then ask it to "make this repo deployable with scarlet". It edits the repo and tells you what to enter in `scarlet init`; it never pushes or touches the server. `scarlet skill show` prints the skill for agents that don't read SKILL.md files.
+
+### Volumes, release commands and path routes
+
+These live in the app's config and are asked for by `scarlet init`:
+
+```yaml
+volumes:
+  - data:/app/data                 # named volume, one per environment
+release: npx prisma migrate deploy # once per deploy, before traffic switches
+environments:
+  staging:
+    domain: staging.example.com
+    path: /api                     # only staging.example.com/api/* goes to this app
+    strip_path: true               # the app sees /users, not /api/users
+```
+
+- **Volumes** are named Docker volumes, `scarlet-<app>-<env>-<name>`, so staging never touches production's data. `scarlet remove` keeps them and prints how to delete them.
+- **The release command** runs in a one-off container of the new image with the env file and volumes, through `/bin/sh -c`. If it fails, the deploy stops and the current version keeps serving. The old version still serves while it runs, so migrations must be backward compatible.
+- **Path routes** let a frontend and its API share one origin (no CORS, first-party cookies). Two apps can't claim the same domain and path.
 
 **A teammate joining** runs, once per server:
 
@@ -91,6 +138,8 @@ Commands that act on an app take its name first. Inside a set-up repo you can le
 | `scarlet env push [app] <env> <file>` / `env pull` | Env vars, stored on the server and never in git |
 | `scarlet remove <app>` | Delete an app from its server |
 | `scarlet server add/list/remove/setup` | Manage servers |
+| `scarlet check` | Build and run the image like a deploy and report what would break (`--json` for agents) |
+| `scarlet skill install` | Install the agent skill that makes a repo deployable (`--project` for the repo) |
 | `scarlet doctor` | Check this machine and every server, with fixes |
 | `scarlet update` | Install the newest release |
 
@@ -113,7 +162,8 @@ Caddy applies a new config all-or-nothing. If a route is ever rejected, the depl
 ```
 /opt/scarlet/
   proxy.conf                     which reverse proxy mode this server uses
-  caddy/sites/<app>.<env>.caddy  one route per app/environment
+  caddy/routes/<app>.<env>.route one route per app/environment: domain, path, upstream
+  caddy/sites/_<domain>.caddy    generated from the routes, one site per domain
   caddy/Caddyfile                only in scarlet-caddy mode
   apps/<app>/app.yaml            the app's config (written by `scarlet init`)
   apps/<app>/<env>.env           chmod 600, passed with --env-file
@@ -125,9 +175,9 @@ Containers are labelled with the app, environment, commit, message and who deplo
 A deploy goes through these steps:
 
 1. Take a per-environment lock, so two people can't deploy the same environment at once.
-2. Pull `image:sha` and start it next to the old container.
+2. Pull `image:sha`, run the release command if there is one, then start the new container next to the old one, with the volumes mounted.
 3. Wait for the health check. Abort right away if the container crash-loops.
-4. Switch the Caddy route and reload it gracefully.
+4. Switch the route, regenerate that domain's Caddy site and reload it gracefully.
 5. Stop the old container.
 6. Prune old images.
 
@@ -147,5 +197,6 @@ Everyone then gets it with `scarlet update`. CI also runs the tests on all three
 
 ```sh
 go test ./...
-SCARLET_E2E=1 go test ./internal/vps -run E2E -v   # real deploys against local Docker
+SCARLET_E2E=1 go test ./internal/vps -run E2E -v     # real deploys against local Docker
+SCARLET_E2E=1 go test ./internal/check -run E2E -v   # scarlet check against small test images
 ```
