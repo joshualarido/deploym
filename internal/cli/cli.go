@@ -18,6 +18,7 @@ import (
 	"scarlet/internal/gh"
 	"scarlet/internal/initflow"
 	"scarlet/internal/tui"
+	"scarlet/internal/update"
 	"scarlet/internal/vps"
 )
 
@@ -69,8 +70,9 @@ Inside a repo set up with scarlet, the name can be left out.`,
 			RunE:  func(*cobra.Command, []string) error { return initflow.Run() },
 		},
 		appsCmd(), statusCmd(), deployCmd(), promoteCmd(), redeployCmd(), rollbackCmd(),
-		logsCmd(), envCmd(), removeCmd(), serverCmd(),
+		logsCmd(), envCmd(), removeCmd(), serverCmd(), updateCmd(),
 	)
+	update.Cleanup()
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, sErr.Render("✗ ")+err.Error())
@@ -564,4 +566,27 @@ func serverCmd() *cobra.Command {
 
 	c.AddCommand(add, list, rm, setup)
 	return c
+}
+
+// ---- update ----
+
+func updateCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "update",
+		Short: "Update scarlet to the newest release",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			fmt.Println(sDim.Render("Checking " + update.Repo + " for a newer release…"))
+			res, err := update.Run(Version)
+			if err != nil {
+				return err
+			}
+			if !res.Updated {
+				fmt.Println(sOK.Render("✓ ") + "Already on the newest version, " + res.To)
+				return nil
+			}
+			fmt.Println(sOK.Render("✓ ") + "Updated " + res.From + " → " + res.To)
+			return nil
+		},
+	}
 }

@@ -255,3 +255,21 @@ func LocalRepo() string {
 	}
 	return ""
 }
+
+// LatestRelease returns the tag of repo's newest published release.
+func LatestRelease(repo string) (string, error) {
+	var r struct {
+		TagName string `json:"tagName"`
+	}
+	b, err := run("release", "view", "-R", repo, "--json", "tagName")
+	if err != nil {
+		return "", err
+	}
+	return r.TagName, json.Unmarshal(b, &r)
+}
+
+// DownloadAsset saves the release asset named asset to path (overwriting it).
+func DownloadAsset(repo, tag, asset, path string) error {
+	_, err := run("release", "download", tag, "-R", repo, "-p", asset, "-O", path, "--clobber")
+	return err
+}
