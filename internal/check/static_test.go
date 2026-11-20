@@ -211,3 +211,20 @@ func TestTailBuffer(t *testing.T) {
 		t.Errorf("tail = %q", got)
 	}
 }
+
+func TestSuggest(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "staging.env")
+	os.WriteFile(f, []byte("DATABASE_URL=file:/app/data/app.db\nCACHE_DB=sqlite:////var/cache/c.db\nOTHER=file:./x.db\n"), 0o600)
+	got := SuggestVolumes(f)
+	if len(got) != 2 || got[0] != "data:/var/cache" || got[1] != "data2:/app/data" {
+		t.Errorf("SuggestVolumes = %v", got)
+	}
+	if SuggestRelease(dir) != "" {
+		t.Error("no migrations, no release")
+	}
+	os.MkdirAll(filepath.Join(dir, "prisma", "migrations"), 0o755)
+	if got := SuggestRelease(dir); got != "npx prisma migrate deploy" {
+		t.Errorf("SuggestRelease = %q", got)
+	}
+}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,7 +121,7 @@ Exits 1 when any check fails. --json prints the report for scripts and agents.`,
 				enc.SetIndent("", "  ")
 				_ = enc.Encode(rep)
 			} else {
-				printReport(os.Stdout, rep)
+				rep.Print(os.Stdout)
 			}
 			if !rep.OK {
 				if asJSON {
@@ -187,49 +186,6 @@ func applyApp(o *check.Options, app *config.App, env string) {
 	if e, ok := app.Environments[env]; ok && e.Domain != "" {
 		o.Domain = e.Domain
 	}
-}
-
-func printReport(w io.Writer, r *check.Report) {
-	fmt.Fprintln(w)
-	for _, c := range r.Checks {
-		var mark string
-		switch c.Status {
-		case check.Pass:
-			mark = sOK.Render("✓")
-		case check.Fail:
-			mark = sErr.Render("✗")
-		case check.Warn:
-			mark = sWarn.Render("!")
-		default:
-			mark = sDim.Render("–")
-		}
-		first, rest, _ := strings.Cut(c.Message, "\n")
-		label := fmt.Sprintf("%-10s", c.ID)
-		if c.Status == check.Skip {
-			fmt.Fprintln(w, " "+mark+" "+sDim.Render(label+" skipped: "+first))
-			continue
-		}
-		fmt.Fprintln(w, " "+mark+" "+sDim.Render(label)+" "+first)
-		for _, l := range strings.Split(rest, "\n") {
-			if l = strings.TrimRight(l, " "); l != "" {
-				fmt.Fprintln(w, sDim.Render(l))
-			}
-		}
-		if c.Hint != "" && c.Status != check.Pass {
-			fmt.Fprintln(w, sDim.Render("   → "+c.Hint))
-		}
-	}
-	fmt.Fprintln(w)
-	if r.OK {
-		fmt.Fprintln(w, sOK.Render("✓ ")+fmt.Sprintf("Ready for scarlet (port %d, health %s)", r.Port, orDash(r.Health)))
-	}
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "–"
-	}
-	return s
 }
 
 func rel(root, p string) string {

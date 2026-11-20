@@ -77,11 +77,6 @@ func Run() error {
 	if plan == nil && len(buildFiles) > 0 {
 		warn("Your Dockerfile has changes that aren't committed; they'll be included in scarlet's commit.")
 	}
-	if len(buildFiles) > 0 {
-		if err := offerTestBuild(root); err != nil {
-			return err
-		}
-	}
 	wfPath := filepath.Join(root, ".github", "workflows", gh.Workflow)
 
 	// ---- server ----
@@ -174,6 +169,11 @@ func Run() error {
 		return err
 	}
 
+	volumes, release, err := askVolumesAndRelease(root, existing)
+	if err != nil {
+		return err
+	}
+
 	var prevEnvs map[string]config.Environment
 	if existing != nil {
 		prevEnvs = existing.Environments
@@ -194,6 +194,8 @@ func Run() error {
 		Platform:     platformFor(facts["arch"]),
 		Port:         atoi(port),
 		Healthcheck:  health,
+		Volumes:      volumes,
+		Release:      release,
 		Retention:    20,
 		Environments: envs,
 		Server:       server,
@@ -202,10 +204,20 @@ func Run() error {
 	if err := app.Validate(); err != nil {
 		return err
 	}
+	if err := routeClash(app, ov.Apps); err != nil {
+		return err
+	}
 
+	var envFiles map[string]string
 	if plan != nil && plan.Static {
 		step("Static site: no env files needed on the server. Build-time values (like VITE_*) come from committed .env files.")
-	} else if err := askEnvFiles(ctx, app, root); err != nil {
+	} else if envFiles, err = chooseEnvFiles(app, root); err != nil {
+		return err
+	}
+	if err := offerCheck(root, app, envFiles[config.Staging]); err != nil {
+		return err
+	}
+	if err := uploadEnvFiles(ctx, app, root, envFiles); err != nil {
 		return err
 	}
 
@@ -283,34 +295,104 @@ func generateDockerfile(root string) (*gen.Plan, error) {
 	return &plan, nil
 }
 
-// offerTestBuild builds the image locally so build errors show up now,
-// not minutes later on GitHub.
-func offerTestBuild(root string) error {
+// offerCheck runs `scarlet check` with the config just entered, so a broken
+// image shows up now instead of after the first deploy.
+func offerCheck(root string, app *config.App, envFile string) error {
 	if exec.Command("docker", "info").Run() != nil {
-		return nil // no local Docker; GitHub will be the first build
-	}
-	test := true
-	if err := huh.NewConfirm().Title("Test the build locally before pushing?").
-		Description("Runs `docker build` on your machine (about a minute) so errors show up now instead of on GitHub.").
-		Value(&test).Run(); err != nil {
-		return err
-	}
-	if !test {
+		step("No local Docker, so skipping `scarlet check`. GitHub will do the first build; run the check later to catch deploy problems early.")
 		return nil
 	}
-	step("Building locally (this is exactly what GitHub Actions will run)")
-	tag := "scarlet-init-test:latest"
-	cmd := exec.Command("docker", "build", "--platform", "linux/amd64", "-t", tag, ".")
-	cmd.Dir = root
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	err := cmd.Run()
-	_ = exec.Command("docker", "rmi", "-f", tag).Run()
-	if err != nil {
-		fmt.Println()
-		return errors.New("the build failed (see above), so nothing was committed or pushed. Fix it, then re-run `scarlet init`")
+	run := true
+	if err := huh.NewConfirm().Title("Run scarlet check before saving?").
+		Description("Builds the image and runs it the way a deploy would (PORT, env file, volumes, release command), " +
+			"then checks the health path, the Host header and SIGTERM. Takes a minute or two.").
+		Value(&run).Run(); err != nil {
+		return err
 	}
-	ok("Local build works")
+	if !run {
+		return nil
+	}
+	o := check.Options{
+		Context:    filepath.Join(root, app.Context),
+		Dockerfile: filepath.Join(root, app.Dockerfile),
+		EnvFile:    envFile,
+		Port:       app.Port,
+		Health:     app.Healthcheck,
+		Volumes:    app.ParsedVolumes(),
+		Release:    app.Release,
+	}
+	if e, ok := app.Environments[config.Staging]; ok && e.Domain != "" {
+		o.Domain = e.Domain
+	}
+	step("Running scarlet check")
+	rep, err := check.Run(context.Background(), o)
+	if err != nil {
+		return err
+	}
+	rep.Print(os.Stdout)
+	if rep.OK {
+		return nil
+	}
+	cont := false
+	if err := huh.NewConfirm().Title("Some checks failed. Save the config anyway?").
+		Description("Deploys will probably fail until these are fixed. Fix them and re-run `scarlet init`, " +
+			"or run `scarlet check` on its own while you work (an agent can use `scarlet check --json`).").
+		Affirmative("Save anyway").Negative("Stop here").Value(&cont).Run(); err != nil {
+		return err
+	}
+	if !cont {
+		return errors.New("stopped so you can fix the failed checks; nothing was saved, committed or pushed")
+	}
 	return nil
+}
+
+// askVolumesAndRelease asks for data volumes and the release command,
+// suggesting them from the env file and the repo's migrations.
+func askVolumesAndRelease(root string, existing *config.App) ([]string, string, error) {
+	var vols []string
+	release := ""
+	if existing != nil {
+		vols, release = existing.Volumes, existing.Release
+	} else {
+		if f := check.DetectEnvFile(root, config.Staging); f != "" {
+			vols = check.SuggestVolumes(filepath.Join(root, f))
+		}
+		release = check.SuggestRelease(root)
+	}
+	volStr := strings.Join(vols, ", ")
+	err := huh.NewForm(huh.NewGroup(
+		huh.NewInput().Title("Volumes (optional)").
+			Description("Directories whose data must survive deploys, as name:/path, comma-separated (e.g. data:/app/data for a SQLite file). "+
+				"Each environment gets its own copy.").
+			Value(&volStr).Validate(func(s string) error {
+			_, err := parseVolumes(s)
+			return err
+		}),
+		huh.NewInput().Title("Release command (optional)").
+			Description("Runs once per deploy in the new image, before it gets traffic. If it fails, the deploy stops and the current version keeps serving. "+
+				"e.g. npx prisma migrate deploy").
+			Value(&release),
+	)).Run()
+	if err != nil {
+		return nil, "", err
+	}
+	vols, _ = parseVolumes(volStr)
+	return vols, strings.TrimSpace(release), nil
+}
+
+func parseVolumes(s string) ([]string, error) {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		v, err := config.ParseVolume(f)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v.String())
+	}
+	return out, nil
 }
 
 // uncommitted reports whether file exists and isn't committed as-is.
@@ -564,7 +646,11 @@ func askEnvironments(name string, caddy bool, prev map[string]config.Environment
 		}
 		domain = strings.TrimSpace(strings.ToLower(domain))
 		if domain != "" {
-			envs[env] = config.Environment{Domain: domain}
+			e, err := askPath(domain, prev[env])
+			if err != nil {
+				return nil, err
+			}
+			envs[env] = e
 			continue
 		}
 		if err := huh.NewInput().Title(strings.ToUpper(env[:1]) + env[1:] + " host port").
@@ -582,7 +668,60 @@ func gitTracked(root, file string) bool {
 	return exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", file).Run() == nil
 }
 
-func askEnvFiles(ctx context.Context, app *config.App, root string) error {
+// routeClash reports another app on the server already serving one of
+// app's domain + path combinations.
+func routeClash(app *config.App, others []*config.App) error {
+	for _, o := range others {
+		if o.Name == app.Name {
+			continue
+		}
+		for oenv, oe := range o.Environments {
+			for env, e := range app.Environments {
+				if e.Domain != "" && e.Domain == oe.Domain && e.Path == oe.Path {
+					where := e.Domain + e.Path
+					return fmt.Errorf("%s (%s) is already served by %s/%s. Use a different domain, or a path like /api for one of them", where, env, o.Name, oenv)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// askPath asks whether the app gets the whole domain or one path on it.
+func askPath(domain string, prev config.Environment) (config.Environment, error) {
+	e := config.Environment{Domain: domain}
+	path := ""
+	if prev.Domain == domain {
+		path = prev.Path
+	}
+	if err := huh.NewInput().Title("Path on " + domain + " (optional)").
+		Description("Only send " + domain + "/<path>/* to this app, so it can share the domain with another app, e.g. /api next to " +
+			"the frontend (same origin: no CORS, cookies just work). Leave empty for the whole domain.").
+		Value(&path).Validate(func(s string) error {
+		if s = strings.TrimSpace(s); s != "" && !config.ValidPath(s) {
+			return errors.New("must look like /api (no trailing slash)")
+		}
+		return nil
+	}).Run(); err != nil {
+		return e, err
+	}
+	if e.Path = strings.TrimSpace(path); e.Path == "" {
+		return e, nil
+	}
+	e.StripPath = true
+	if prev.Path == e.Path {
+		e.StripPath = prev.StripPath
+	}
+	err := huh.NewConfirm().Title("Strip " + e.Path + " before forwarding?").
+		Description("Yes: a request for " + e.Path + "/users reaches the app as /users. No: it arrives as " + e.Path + "/users.").
+		Value(&e.StripPath).Run()
+	return e, err
+}
+
+// chooseEnvFiles picks an env file per environment (env -> absolute path),
+// offering staging.env / production.env when they exist.
+func chooseEnvFiles(app *config.App, root string) (map[string]string, error) {
+	files := map[string]string{}
 	for _, env := range app.EnvNames() {
 		dest := vps.EnvFilePath(app.Name, env)
 		var path string
@@ -595,7 +734,7 @@ func askEnvFiles(ctx context.Context, app *config.App, root string) error {
 				Description("Stored on the server at " + dest + ", replacing what's there. Change later with `scarlet env push`.").
 				Affirmative("Upload").Negative("Pick another file").
 				Value(&use).Run(); err != nil {
-				return err
+				return nil, err
 			}
 			if use {
 				path = found
@@ -605,8 +744,19 @@ func askEnvFiles(ctx context.Context, app *config.App, root string) error {
 			if err := huh.NewInput().Title("Env file to upload for " + env + " (optional)").
 				Description("Stored on the server at " + dest + ", never in git. Leave empty to skip. Change later with `scarlet env push`.").
 				Placeholder(check.EnvFileCandidates(env)[0]).
-				Value(&path).Run(); err != nil {
-				return err
+				Value(&path).Validate(func(s string) error {
+				if s = strings.TrimSpace(s); s == "" {
+					return nil
+				}
+				if !filepath.IsAbs(s) {
+					s = filepath.Join(root, s)
+				}
+				if _, err := os.Stat(s); err != nil {
+					return errors.New("no such file")
+				}
+				return nil
+			}).Run(); err != nil {
+				return nil, err
 			}
 		}
 		if path = strings.TrimSpace(path); path == "" {
@@ -614,6 +764,17 @@ func askEnvFiles(ctx context.Context, app *config.App, root string) error {
 		}
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(root, path)
+		}
+		files[env] = path
+	}
+	return files, nil
+}
+
+func uploadEnvFiles(ctx context.Context, app *config.App, root string, files map[string]string) error {
+	for _, env := range app.EnvNames() {
+		path, found := files[env]
+		if !found {
+			continue
 		}
 		b, err := os.ReadFile(path)
 		if err != nil {
