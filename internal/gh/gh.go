@@ -1,0 +1,201 @@
+// Package gh talks to GitHub through the `gh` CLI, reusing its auth.
+package gh
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// Workflow is the file name scarlet generates under .github/workflows.
+const Workflow = "scarlet.yml"
+
+func run(args ...string) ([]byte, error) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		return nil, errors.New("the GitHub CLI `gh` is required: https://cli.github.com (then `gh auth login`)")
+	}
+	var out, errb bytes.Buffer
+	cmd := exec.Command("gh", args...)
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("gh %s: %s", args[0], msg)
+	}
+	return out.Bytes(), nil
+}
+
+func api(path string, v any) error {
+	b, err := run("api", path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+type Repo struct {
+	NameWithOwner    string `json:"nameWithOwner"`
+	IsPrivate        bool   `json:"isPrivate"`
+	DefaultBranchRef struct {
+		Name string `json:"name"`
+	} `json:"defaultBranchRef"`
+}
+
+func (r Repo) Owner() string { o, _, _ := strings.Cut(r.NameWithOwner, "/"); return o }
+func (r Repo) Name() string  { _, n, _ := strings.Cut(r.NameWithOwner, "/"); return n }
+
+// CurrentRepo resolves the GitHub repo of the current directory.
+func CurrentRepo() (Repo, error) {
+	var r Repo
+	b, err := run("repo", "view", "--json", "nameWithOwner,isPrivate,defaultBranchRef")
+	if err != nil {
+		return r, err
+	}
+	return r, json.Unmarshal(b, &r)
+}
+
+// Login returns the authenticated user's login.
+func Login() (string, error) {
+	var u struct {
+		Login string `json:"login"`
+	}
+	return u.Login, api("user", &u)
+}
+
+type Commit struct {
+	SHA     string
+	Message string // first line
+	Author  string
+	Date    time.Time
+	URL     string
+}
+
+func (c Commit) Short() string { return Short(c.SHA) }
+
+func Short(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// Commits lists the latest n commits on branch.
+func Commits(repo, branch string, n int) ([]Commit, error) {
+	var raw []struct {
+		SHA     string `json:"sha"`
+		HTMLURL string `json:"html_url"`
+		Commit  struct {
+			Message string `json:"message"`
+			Author  struct {
+				Name string    `json:"name"`
+				Date time.Time `json:"date"`
+			} `json:"author"`
+		} `json:"commit"`
+		Author *struct {
+			Login string `json:"login"`
+		} `json:"author"`
+	}
+	path := fmt.Sprintf("repos/%s/commits?sha=%s&per_page=%d", repo, url.QueryEscape(branch), n)
+	if err := api(path, &raw); err != nil {
+		return nil, err
+	}
+	cs := make([]Commit, 0, len(raw))
+	for _, r := range raw {
+		msg, _, _ := strings.Cut(r.Commit.Message, "\n")
+		author := r.Commit.Author.Name
+		if r.Author != nil && r.Author.Login != "" {
+			author = r.Author.Login
+		}
+		cs = append(cs, Commit{SHA: r.SHA, Message: msg, Author: author, Date: r.Commit.Author.Date, URL: r.HTMLURL})
+	}
+	return cs, nil
+}
+
+// Build is the latest workflow run for a commit.
+type Build struct {
+	Status     string // queued, in_progress, completed
+	Conclusion string // success, failure, cancelled, ...
+	URL        string
+	CreatedAt  time.Time
+}
+
+func (b Build) Succeeded() bool { return b.Status == "completed" && b.Conclusion == "success" }
+func (b Build) Running() bool   { return b.Status != "completed" }
+
+// Builds maps commit SHA -> its most recent scarlet build.
+// Rebuilds triggered via workflow_dispatch are titled "scarlet build <sha>".
+func Builds(repo string) (map[string]Build, error) {
+	var raw struct {
+		Runs []struct {
+			HeadSHA      string    `json:"head_sha"`
+			Event        string    `json:"event"`
+			Status       string    `json:"status"`
+			Conclusion   string    `json:"conclusion"`
+			HTMLURL      string    `json:"html_url"`
+			DisplayTitle string    `json:"display_title"`
+			CreatedAt    time.Time `json:"created_at"`
+		} `json:"workflow_runs"`
+	}
+	path := fmt.Sprintf("repos/%s/actions/workflows/%s/runs?per_page=100", repo, Workflow)
+	if err := api(path, &raw); err != nil {
+		if strings.Contains(err.Error(), "Not Found") {
+			return map[string]Build{}, nil // workflow not pushed yet
+		}
+		return nil, err
+	}
+	m := map[string]Build{}
+	for _, r := range raw.Runs { // newest first
+		sha := r.HeadSHA
+		if r.Event == "workflow_dispatch" {
+			if s, ok := strings.CutPrefix(r.DisplayTitle, "scarlet build "); ok {
+				sha = strings.TrimSpace(s)
+			}
+		}
+		if _, seen := m[sha]; !seen {
+			m[sha] = Build{Status: r.Status, Conclusion: r.Conclusion, URL: r.HTMLURL, CreatedAt: r.CreatedAt}
+		}
+	}
+	return m, nil
+}
+
+// Rebuild triggers the scarlet workflow for a specific commit.
+func Rebuild(repo, branch, sha string) error {
+	_, err := run("workflow", "run", Workflow, "-R", repo, "--ref", branch, "-f", "sha="+sha)
+	return err
+}
+
+// ResolveSHA expands a short SHA, branch or tag to a full commit SHA.
+func ResolveSHA(repo, ref string) (string, error) {
+	var c struct {
+		SHA string `json:"sha"`
+	}
+	if err := api(fmt.Sprintf("repos/%s/commits/%s", repo, url.PathEscape(ref)), &c); err != nil {
+		return "", err
+	}
+	return c.SHA, nil
+}
+
+// LatestBuilt returns the newest commit on branch whose build succeeded.
+func LatestBuilt(repo, branch string) (Commit, error) {
+	commits, err := Commits(repo, branch, 50)
+	if err != nil {
+		return Commit{}, err
+	}
+	builds, err := Builds(repo)
+	if err != nil {
+		return Commit{}, err
+	}
+	for _, c := range commits {
+		if b, ok := builds[c.SHA]; ok && b.Succeeded() {
+			return c, nil
+		}
+	}
+	return Commit{}, fmt.Errorf("no successful scarlet build on %s yet (push a commit, or check the Actions tab)", branch)
+}

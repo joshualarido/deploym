@@ -1,0 +1,508 @@
+// Package initflow implements `scarlet init`: a guided setup that writes
+// scarlet.yaml + the GitHub Actions workflow, prepares the VPS, and
+// optionally commits and pushes so the first build starts right away.
+package initflow
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"text/template"
+
+	"github.com/charmbracelet/huh"
+	"github.com/charmbracelet/lipgloss"
+
+	"scarlet/internal/config"
+	"scarlet/internal/gh"
+	"scarlet/internal/vps"
+)
+
+//go:embed workflow.yml.tmpl
+var workflowTmpl string
+
+var (
+	okStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	warnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	dimStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	headStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("204"))
+)
+
+func ok(format string, a ...any)   { fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf(format, a...)) }
+func warn(format string, a ...any) { fmt.Println(warnStyle.Render("! ") + fmt.Sprintf(format, a...)) }
+func step(format string, a ...any) { fmt.Println(dimStyle.Render("→ ") + fmt.Sprintf(format, a...)) }
+
+const newServer = "__new__"
+
+func Run() error {
+	fmt.Println(headStyle.Render("scarlet init") + dimStyle.Render("  set up build + deploy for this repo"))
+	fmt.Println()
+
+	root, err := gitRoot()
+	if err != nil {
+		return errors.New("not inside a git repository")
+	}
+	repo, err := gh.CurrentRepo()
+	if err != nil {
+		return fmt.Errorf("couldn't resolve the GitHub repo: %w", err)
+	}
+	ok("GitHub repo %s", repo.NameWithOwner)
+
+	cfgPath := filepath.Join(root, config.FileName)
+	wfPath := filepath.Join(root, ".github", "workflows", gh.Workflow)
+	if _, err := os.Stat(cfgPath); err == nil {
+		overwrite := false
+		if err := huh.NewConfirm().Title("scarlet.yaml already exists. Overwrite it?").Value(&overwrite).Run(); err != nil {
+			return err
+		}
+		if !overwrite {
+			return nil
+		}
+	}
+
+	// ---- app ----
+	dockerfile := "Dockerfile"
+	if _, err := os.Stat(filepath.Join(root, dockerfile)); err != nil {
+		return errors.New("no Dockerfile at the repo root. scarlet builds a Docker image per commit, so add one and re-run `scarlet init`")
+	}
+	ok("Found %s", dockerfile)
+
+	branch := repo.DefaultBranchRef.Name
+	if branch == "" {
+		branch = "main"
+	}
+	name := sanitizeName(repo.Name())
+	port := strconv.Itoa(exposedPort(filepath.Join(root, dockerfile), 3000))
+	health := "/"
+
+	err = huh.NewForm(huh.NewGroup(
+		huh.NewInput().Title("App name").Description("Used for container names on the server.").
+			Value(&name).Validate(validName),
+		huh.NewInput().Title("Branch to build").Value(&branch).Validate(required),
+		huh.NewInput().Title("Container port").Description("The port your app listens on inside the container.").
+			Value(&port).Validate(validPort),
+		huh.NewInput().Title("Health check path").
+			Description("Must return 2xx/3xx before traffic switches over. Leave empty to only check the container stays up.").
+			Value(&health).Validate(func(s string) error {
+			if s != "" && !strings.HasPrefix(s, "/") {
+				return errors.New("must start with /")
+			}
+			return nil
+		}),
+	)).Run()
+	if err != nil {
+		return err
+	}
+
+	// ---- server ----
+	server, serverName, err := askServer()
+	if err != nil {
+		return err
+	}
+
+	ctx := context.Background()
+	step("Connecting to %s", server)
+	if err := vps.Ping(ctx, server); err != nil {
+		fmt.Println()
+		warn("Can't SSH in non-interactively: %v", err)
+		fmt.Println(dimStyle.Render(fmt.Sprintf("  scarlet needs key-based SSH. Try: ssh-copy-id %s", server.Target())))
+		return errors.New("ssh connection failed")
+	}
+	ok("SSH works")
+
+	facts, err := vps.Check(ctx, server)
+	if err != nil {
+		return err
+	}
+	if !facts.OK("setup") || !facts.OK("docker") {
+		doSetup := true
+		email := ""
+		err := huh.NewForm(huh.NewGroup(
+			huh.NewConfirm().Title("Prepare this server for scarlet?").
+				Description("Installs Docker if missing, creates /opt/scarlet and starts Caddy on ports 80/443 for automatic HTTPS. May ask for your sudo password.").
+				Value(&doSetup),
+			huh.NewInput().Title("Email for Let's Encrypt (optional)").Value(&email),
+		)).Run()
+		if err != nil {
+			return err
+		}
+		if !doSetup {
+			return errors.New("server setup is required; re-run `scarlet init` when ready")
+		}
+		if err := vps.Setup(server, strings.TrimSpace(email)); err != nil {
+			return fmt.Errorf("server setup failed: %w", err)
+		}
+		if facts, err = vps.Check(ctx, server); err != nil {
+			return err
+		}
+	}
+	if facts["docker"] != "ok" {
+		return fmt.Errorf("%s can't run docker without sudo. If you were just added to the docker group, re-run `scarlet init` to pick it up", server.User)
+	}
+	ok("Server ready (%s)", facts["arch"])
+	if !facts.OK("caddy") {
+		warn("Caddy isn't running, so domains won't work. Use host ports, or free ports 80/443 and run `scarlet server setup`.")
+	}
+
+	if !facts.OK("ghcr") {
+		if err := askRegistryLogin(ctx, server, repo, serverName); err != nil {
+			return err
+		}
+	} else {
+		ok("Server can pull from ghcr.io")
+	}
+
+	// ---- environments ----
+	envs, err := askEnvironments(name, facts.OK("caddy"))
+	if err != nil {
+		return err
+	}
+
+	app := &config.App{
+		Name:         name,
+		Repo:         repo.NameWithOwner,
+		Branch:       branch,
+		Image:        "ghcr.io/" + strings.ToLower(repo.Owner()) + "/" + name,
+		Dockerfile:   dockerfile,
+		Context:      ".",
+		Platform:     platformFor(facts["arch"]),
+		Port:         atoi(port),
+		Healthcheck:  health,
+		Retention:    20,
+		Server:       server,
+		Environments: envs,
+	}
+	if err := app.Validate(); err != nil {
+		return err
+	}
+
+	// ---- env files ----
+	if err := askEnvFiles(ctx, app, root); err != nil {
+		return err
+	}
+
+	// ---- write files ----
+	if err := app.Save(cfgPath); err != nil {
+		return err
+	}
+	ok("Wrote %s", rel(root, cfgPath))
+	if err := writeWorkflow(wfPath, app); err != nil {
+		return err
+	}
+	ok("Wrote %s", rel(root, wfPath))
+
+	if g, err := config.LoadGlobal(); err == nil {
+		_ = g.Remember(serverName, server)
+	}
+
+	var domains []string
+	for _, n := range app.EnvNames() {
+		if d := app.Environments[n].Domain; d != "" {
+			domains = append(domains, d)
+		}
+	}
+	if len(domains) > 0 {
+		warn("Point DNS for %s at %s (A/AAAA record) so HTTPS certificates can be issued.", strings.Join(domains, ", "), server.Host)
+	}
+
+	return commitAndPush(root, cfgPath, wfPath, branch)
+}
+
+func askServer() (config.Server, string, error) {
+	g, _ := config.LoadGlobal()
+	choice := newServer
+	if g != nil && len(g.Servers) > 0 {
+		opts := []huh.Option[string]{}
+		for _, n := range g.ServerNames() {
+			opts = append(opts, huh.NewOption(fmt.Sprintf("%s (%s)", n, g.Servers[n]), n))
+		}
+		opts = append(opts, huh.NewOption("+ New server", newServer))
+		if err := huh.NewSelect[string]().Title("Which server?").Options(opts...).Value(&choice).Run(); err != nil {
+			return config.Server{}, "", err
+		}
+		if choice != newServer {
+			return g.Servers[choice], choice, nil
+		}
+	}
+
+	var host, user, sshPort, name string
+	user, sshPort = "root", "22"
+	err := huh.NewForm(huh.NewGroup(
+		huh.NewInput().Title("Server host or IP").Value(&host).Validate(required),
+		huh.NewInput().Title("SSH user").Value(&user).Validate(required),
+		huh.NewInput().Title("SSH port").Value(&sshPort).Validate(validPort),
+		huh.NewInput().Title("Nickname for this server").Description("So other apps can reuse it. Defaults to the host.").Value(&name),
+	)).Run()
+	if err != nil {
+		return config.Server{}, "", err
+	}
+	s := config.Server{Host: strings.TrimSpace(host), User: strings.TrimSpace(user), Port: atoi(sshPort)}
+	if s.Port == 22 {
+		s.Port = 0
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		name = s.Host
+	}
+	return s, name, nil
+}
+
+func askRegistryLogin(ctx context.Context, s config.Server, repo gh.Repo, serverName string) error {
+	login := true
+	desc := "Needed when the image is private (the default for GHCR packages)."
+	if err := huh.NewConfirm().Title("Let the server pull images from ghcr.io?").Description(desc).Value(&login).Run(); err != nil {
+		return err
+	}
+	if !login {
+		warn("Skipped. Deploys will fail unless the GHCR package is public.")
+		return nil
+	}
+	user, _ := gh.Login()
+	if user == "" {
+		user = repo.Owner()
+	}
+	tokenURL := "https://github.com/settings/tokens/new?scopes=read:packages&description=" + "scarlet-" + sanitizeName(serverName)
+	var token string
+	err := huh.NewForm(huh.NewGroup(
+		huh.NewInput().Title("GitHub username").Value(&user).Validate(required),
+		huh.NewInput().Title("Token with read:packages only").
+			Description("Create a classic token here (read:packages only):\n"+tokenURL).
+			EchoMode(huh.EchoModePassword).Value(&token).Validate(required),
+	)).Run()
+	if err != nil {
+		return err
+	}
+	if err := vps.RegistryLogin(ctx, s, strings.TrimSpace(user), strings.TrimSpace(token)); err != nil {
+		return fmt.Errorf("docker login on server failed: %w", err)
+	}
+	ok("Server logged in to ghcr.io")
+	return nil
+}
+
+func askEnvironments(name string, caddy bool) (map[string]config.Environment, error) {
+	envs := map[string]config.Environment{}
+	defaults := map[string]string{config.Staging: "8081", config.Production: "8080"}
+	for _, env := range []string{config.Staging, config.Production} {
+		var domain string
+		hostPort := defaults[env]
+		desc := "e.g. " + env + "." + name + ".com. Leave empty to expose a port on the server instead."
+		if env == config.Production {
+			desc = "e.g. " + name + ".com. Leave empty to expose a port on the server instead."
+		}
+		if caddy {
+			if err := huh.NewInput().Title(strings.ToUpper(env[:1]) + env[1:] + " domain").Description(desc).
+				Value(&domain).Validate(validDomain).Run(); err != nil {
+				return nil, err
+			}
+		}
+		domain = strings.TrimSpace(strings.ToLower(domain))
+		if domain != "" {
+			envs[env] = config.Environment{Domain: domain}
+			continue
+		}
+		if err := huh.NewInput().Title(strings.ToUpper(env[:1]) + env[1:] + " host port").
+			Description("Served at http://<server>:<port>. Deploys briefly stop the old container (no domain = no zero-downtime).").
+			Value(&hostPort).Validate(validPort).Run(); err != nil {
+			return nil, err
+		}
+		envs[env] = config.Environment{HostPort: atoi(hostPort)}
+	}
+	return envs, nil
+}
+
+func askEnvFiles(ctx context.Context, app *config.App, root string) error {
+	for _, env := range app.EnvNames() {
+		var path string
+		placeholder := ""
+		for _, c := range []string{".env." + env, ".env"} {
+			if _, err := os.Stat(filepath.Join(root, c)); err == nil {
+				placeholder = c
+				break
+			}
+		}
+		in := huh.NewInput().Title("Env file to upload for " + env + " (optional)").
+			Description("Stored on the server at " + vps.EnvFilePath(app.Name, env) + ", never in git. Change later with `scarlet env push`.").
+			Value(&path)
+		if placeholder != "" {
+			in = in.Placeholder(placeholder)
+		}
+		if err := in.Run(); err != nil {
+			return err
+		}
+		if path = strings.TrimSpace(path); path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(root, path)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := vps.PushEnv(ctx, app, env, b); err != nil {
+			return fmt.Errorf("uploading env for %s: %w", env, err)
+		}
+		ok("Uploaded %s → %s", rel(root, path), env)
+	}
+	return nil
+}
+
+func writeWorkflow(path string, app *config.App) error {
+	t, err := template.New("wf").Delims("[[", "]]").Parse(workflowTmpl)
+	if err != nil {
+		return err
+	}
+	platform := app.Platform
+	if platform == "" {
+		platform = "linux/amd64"
+	}
+	var buf bytes.Buffer
+	err = t.Execute(&buf, map[string]any{
+		"Branch":     app.Branch,
+		"Image":      app.Image,
+		"Context":    app.Context,
+		"Dockerfile": app.Dockerfile,
+		"Platform":   platform,
+		"NeedsQEMU":  platform != "linux/amd64",
+		"Retention":  app.Retention,
+		"Package":    app.Image[strings.LastIndex(app.Image, "/")+1:],
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
+func commitAndPush(root, cfgPath, wfPath, branch string) error {
+	current, _ := git(root, "rev-parse", "--abbrev-ref", "HEAD")
+	fmt.Println()
+	title := "Commit these files and push to start the first build?"
+	if current != branch {
+		title = fmt.Sprintf("Commit these files on %q and push? (builds start once this reaches %q)", current, branch)
+	}
+	doIt := true
+	if err := huh.NewConfirm().Title(title).Value(&doIt).Run(); err != nil {
+		return err
+	}
+	if !doIt {
+		fmt.Println(dimStyle.Render("  When ready: git add scarlet.yaml .github/workflows/scarlet.yml && git commit -m \"ci: set up scarlet\" && git push"))
+		return nil
+	}
+	if _, err := git(root, "add", rel(root, cfgPath), rel(root, wfPath)); err != nil {
+		return err
+	}
+	if _, err := git(root, "diff", "--cached", "--quiet"); err == nil {
+		ok("Nothing new to commit")
+	} else {
+		if _, err := git(root, "commit", "-m", "ci: set up scarlet build + deploy"); err != nil {
+			return err
+		}
+		ok("Committed")
+	}
+	if _, err := git(root, "push", "-u", "origin", "HEAD"); err != nil {
+		return err
+	}
+	ok("Pushed %s", current)
+	fmt.Println()
+	fmt.Println("Next: run " + headStyle.Render("scarlet") + " to watch the build and deploy it to staging.")
+	return nil
+}
+
+// ---- helpers ----
+
+func gitRoot() (string, error) { return git(".", "rev-parse", "--show-toplevel") }
+
+func git(dir string, args ...string) (string, error) {
+	var out, errb bytes.Buffer
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(errb.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+var exposeRe = regexp.MustCompile(`(?im)^\s*EXPOSE\s+(\d+)`)
+
+func exposedPort(dockerfile string, fallback int) int {
+	b, err := os.ReadFile(dockerfile)
+	if err != nil {
+		return fallback
+	}
+	if m := exposeRe.FindSubmatch(b); m != nil {
+		return atoi(string(m[1]))
+	}
+	return fallback
+}
+
+func platformFor(arch string) string {
+	switch arch {
+	case "aarch64", "arm64":
+		return "linux/arm64"
+	case "armv7l":
+		return "linux/arm/v7"
+	}
+	return "linux/amd64"
+}
+
+var nonName = regexp.MustCompile(`[^a-z0-9-]+`)
+
+func sanitizeName(s string) string {
+	s = nonName.ReplaceAllString(strings.ToLower(s), "-")
+	s = strings.Trim(s, "-")
+	if len(s) > 40 {
+		s = s[:40]
+	}
+	return s
+}
+
+func atoi(s string) int { n, _ := strconv.Atoi(strings.TrimSpace(s)); return n }
+
+func rel(root, p string) string {
+	if r, err := filepath.Rel(root, p); err == nil {
+		return r
+	}
+	return p
+}
+
+func required(s string) error {
+	if strings.TrimSpace(s) == "" {
+		return errors.New("required")
+	}
+	return nil
+}
+
+func validName(s string) error {
+	if !config.ValidName(s) {
+		return errors.New("lowercase letters, digits and dashes only")
+	}
+	return nil
+}
+
+func validPort(s string) error {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("must be a port number")
+	}
+	return nil
+}
+
+var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$`)
+
+func validDomain(s string) error {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s != "" && !domainRe.MatchString(s) {
+		return errors.New("not a valid domain")
+	}
+	return nil
+}
