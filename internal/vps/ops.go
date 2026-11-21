@@ -35,6 +35,8 @@ var (
 	stopScript string
 	//go:embed scripts/lib.sh
 	libScript string
+	//go:embed scripts/server_stats.sh
+	serverStatsScript string
 )
 
 // Proxy modes (see scripts/lib.sh).
@@ -113,11 +115,86 @@ func RemoveApp(ctx context.Context, app *config.App, w io.Writer) error {
 	return Stream(ctx, app.Server, buildScript(map[string]string{"APP": app.Name, "IMAGE": app.Image}, libScript+removeScript), w)
 }
 
-// Overview is everything on one server: app configs plus containers.
+// DiskStats is usage for one mounted filesystem.
+type DiskStats struct {
+	Mount string
+	Used  uint64
+	Total uint64
+	Avail uint64
+}
+
+// Pct returns filesystem usage percentage (matching df's Used/(Used+Avail)
+// so root-reserved blocks are reflected accurately).
+func (d DiskStats) Pct() float64 {
+	if denom := d.Used + d.Avail; denom > 0 {
+		return float64(d.Used) * 100 / float64(denom)
+	}
+	if d.Total > 0 {
+		return float64(d.Used) * 100 / float64(d.Total)
+	}
+	return 0
+}
+
+// DockerDiskEntry is one row from `docker system df`.
+type DockerDiskEntry struct {
+	Type        string
+	TotalCount  string
+	Active      string
+	Size        string
+	Reclaimable string
+}
+
+// HostStats is CPU, memory and storage health for a server.
+type HostStats struct {
+	CPUCores  int
+	CPUPct    float64
+	HasCPUPct bool
+	Load1     float64
+	Load5     float64
+	Load15    float64
+	UptimeSec int64
+	Arch      string
+	Hostname  string
+	OS        string
+	Kernel    string
+
+	MemUsed   uint64
+	MemTotal  uint64
+	SwapUsed  uint64
+	SwapTotal uint64
+
+	Disk       DiskStats
+	ExtraDisks []DiskStats
+	DockerDisk []DockerDiskEntry
+}
+
+// HasHost reports whether any host resource metrics were collected.
+func (h HostStats) HasHost() bool {
+	return h.MemTotal > 0 || h.Disk.Total > 0 || h.CPUCores > 0
+}
+
+// MemPct returns memory usage percentage (0-100).
+func (h HostStats) MemPct() float64 {
+	if h.MemTotal == 0 {
+		return 0
+	}
+	return float64(h.MemUsed) * 100 / float64(h.MemTotal)
+}
+
+// SwapPct returns swap usage percentage (0-100).
+func (h HostStats) SwapPct() float64 {
+	if h.SwapTotal == 0 {
+		return 0
+	}
+	return float64(h.SwapUsed) * 100 / float64(h.SwapTotal)
+}
+
+// Overview is everything on one server: app configs, containers and host stats.
 type Overview struct {
 	Apps       []*config.App
 	Containers []Container
 	Others     []Other
+	Host       HostStats
 	NotSetUp   bool
 	Proxy      string // proxy mode, empty if not configured yet
 	BadConfigs []string
@@ -142,13 +219,28 @@ type OverviewOpts struct {
 	All   bool // include non-scarlet containers
 }
 
-// LoadOverview fetches app configs and containers in a single ssh round trip.
+// LoadOverview fetches app configs, containers and host stats in a single ssh round trip.
 func LoadOverview(ctx context.Context, name string, s config.Server, o OverviewOpts) (*Overview, error) {
 	vars := map[string]string{"APP": "", "STATS": b01(o.Stats), "ALL": b01(o.All)}
 	out, err := Run(ctx, s, buildScript(vars, appsScript+"\n"+statusScript))
 	if err != nil {
 		return nil, err
 	}
+	return parseOverview(name, s, out), nil
+}
+
+// LoadServerStats fetches full host stats, Docker storage breakdown and
+// per-container CPU/memory usage for one server in a single ssh round trip.
+func LoadServerStats(ctx context.Context, name string, s config.Server) (*Overview, error) {
+	vars := map[string]string{"APP": "", "STATS": "1", "ALL": "1"}
+	out, err := Run(ctx, s, buildScript(vars, appsScript+"\n"+statusScript+"\n"+serverStatsScript))
+	if err != nil {
+		return nil, err
+	}
+	return parseOverview(name, s, out), nil
+}
+
+func parseOverview(name string, s config.Server, out string) *Overview {
 	ov := &Overview{}
 	var rest strings.Builder
 	var cur *strings.Builder
@@ -175,8 +267,8 @@ func LoadOverview(ctx context.Context, name string, s config.Server, o OverviewO
 			rest.WriteString(line + "\n")
 		}
 	}
-	ov.Containers, ov.Others = parseStatus(rest.String())
-	return ov, nil
+	ov.Containers, ov.Others, ov.Host = parseStatus(rest.String())
+	return ov
 }
 
 // ---- deploy ----
@@ -273,11 +365,13 @@ type Other struct {
 	CPU, Mem                          string
 }
 
-func parseStatus(out string) ([]Container, []Other) {
+func parseStatus(out string) ([]Container, []Other, HostStats) {
 	var cs []Container
 	var others []Other
+	var host HostStats
 	type stat struct{ cpu, mem string }
 	stats := map[string]stat{}
+	seenMounts := map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		f := strings.Split(sc.Text(), "\t")
@@ -297,6 +391,76 @@ func parseStatus(out string) ([]Container, []Other) {
 				continue
 			}
 			others = append(others, Other{Name: f[1], Image: f[2], State: f[3], Status: f[4], Ports: f[5]})
+		case f[0] == "H" && len(f) >= 3:
+			switch f[1] {
+			case "mem":
+				if len(f) >= 4 {
+					usedKB, _ := strconv.ParseUint(f[2], 10, 64)
+					totKB, _ := strconv.ParseUint(f[3], 10, 64)
+					host.MemUsed = usedKB * 1024
+					host.MemTotal = totKB * 1024
+				}
+				if len(f) >= 6 {
+					sUsedKB, _ := strconv.ParseUint(f[4], 10, 64)
+					sTotKB, _ := strconv.ParseUint(f[5], 10, 64)
+					host.SwapUsed = sUsedKB * 1024
+					host.SwapTotal = sTotKB * 1024
+				}
+			case "disk":
+				if len(f) >= 6 {
+					usedKB, _ := strconv.ParseUint(f[2], 10, 64)
+					totKB, _ := strconv.ParseUint(f[3], 10, 64)
+					availKB, _ := strconv.ParseUint(f[4], 10, 64)
+					mount := f[5]
+					if seenMounts[mount] || totKB == 0 {
+						continue
+					}
+					seenMounts[mount] = true
+					d := DiskStats{Mount: mount, Used: usedKB * 1024, Total: totKB * 1024, Avail: availKB * 1024}
+					if host.Disk.Total == 0 {
+						host.Disk = d
+					} else {
+						host.ExtraDisks = append(host.ExtraDisks, d)
+					}
+				}
+			case "cpu":
+				if len(f) >= 6 {
+					host.CPUCores, _ = strconv.Atoi(f[2])
+					host.Load1, _ = strconv.ParseFloat(f[3], 64)
+					host.Load5, _ = strconv.ParseFloat(f[4], 64)
+					host.Load15, _ = strconv.ParseFloat(f[5], 64)
+				}
+				if len(f) >= 7 {
+					host.UptimeSec, _ = strconv.ParseInt(f[6], 10, 64)
+				}
+				if len(f) >= 8 {
+					host.Arch = f[7]
+				}
+			case "cpupct":
+				if pct, err := strconv.ParseFloat(f[2], 64); err == nil {
+					if pct < 0 {
+						pct = 0
+					} else if pct > 100 {
+						pct = 100
+					}
+					host.CPUPct = pct
+					host.HasCPUPct = true
+				}
+			case "sys":
+				if len(f) >= 5 {
+					host.Hostname = f[2]
+					host.OS = f[3]
+					host.Kernel = f[4]
+				}
+			}
+		case f[0] == "D" && len(f) >= 6:
+			host.DockerDisk = append(host.DockerDisk, DockerDiskEntry{
+				Type:        f[1],
+				TotalCount:  f[2],
+				Active:      f[3],
+				Size:        f[4],
+				Reclaimable: f[5],
+			})
 		}
 	}
 	for i := range cs {
@@ -305,7 +469,7 @@ func parseStatus(out string) ([]Container, []Other) {
 	for i := range others {
 		others[i].CPU, others[i].Mem = stats[others[i].Name].cpu, stats[others[i].Name].mem
 	}
-	return cs, others
+	return cs, others, host
 }
 
 func byEnv(cs []Container, app string) map[string]Container {
@@ -327,7 +491,7 @@ func Current(ctx context.Context, app *config.App) (map[string]Container, error)
 	if err != nil {
 		return nil, err
 	}
-	cs, _ := parseStatus(out)
+	cs, _, _ := parseStatus(out)
 	return byEnv(cs, app.Name), nil
 }
 

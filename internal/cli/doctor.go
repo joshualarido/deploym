@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"scarlet/internal/fleet"
 	"scarlet/internal/gh"
+	"scarlet/internal/tui"
 	"scarlet/internal/vps"
 )
 
@@ -159,12 +161,42 @@ func (d *doctor) servers() {
 		if !r.facts.OK("ghcr") {
 			problems = append(problems, "this ssh user isn't logged in to ghcr.io, so private images won't pull.\nRe-run `scarlet init` in a project on this server, or log in as the user who already is")
 		}
+		diskPct, hasDisk := parseFactInt(r.facts["disk_pct"])
+		diskAvailKB, _ := strconv.ParseUint(r.facts["disk_avail_kb"], 10, 64)
+		memPct, hasMem := parseFactInt(r.facts["mem_pct"])
+		if hasDisk && diskPct >= 92 {
+			problems = append(problems, fmt.Sprintf("disk is %d%% full (%s free). Deploys may fail to pull images.\nInspect with `scarlet server stats %s` and clean unused Docker images/cache on the server:\n  docker image prune -f && docker builder prune -f",
+				diskPct, tui.FormatBytes(diskAvailKB*1024), s.Name))
+		}
 		if len(problems) > 0 {
 			d.fail(name, strings.Join(problems, "\n"))
 			continue
 		}
-		d.ok(name, "")
+		var detail []string
+		if hasDisk {
+			detail = append(detail, fmt.Sprintf("disk %d%% (%s free)", diskPct, tui.FormatBytes(diskAvailKB*1024)))
+		}
+		if hasMem {
+			detail = append(detail, fmt.Sprintf("RAM %d%%", memPct))
+		}
+		suffix := ""
+		if len(detail) > 0 {
+			suffix = "  " + strings.Join(detail, " · ")
+		}
+		if (hasDisk && diskPct >= 80) || (hasMem && memPct >= 85) {
+			d.note(name, suffix+" (getting tight; run `scarlet server stats "+s.Name+"`)")
+		} else {
+			d.ok(name, suffix)
+		}
 	}
+}
+
+func parseFactInt(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(s)
+	return v, err == nil
 }
 
 // sshFix turns an ssh failure into the likely fix.

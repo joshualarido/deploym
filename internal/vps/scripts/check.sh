@@ -27,3 +27,24 @@ if [ -n "$other" ]; then echo "docker_caddy=$other"; fi
 if command -v ss >/dev/null 2>&1 && ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq '[:.](80|443)$'; then
   echo "ports_busy=1"
 fi
+
+# Disk & memory health for `scarlet doctor`.
+df_path="/"
+if [ -d "$ROOT" ]; then df_path="$ROOT"; fi
+df -Pk "$df_path" 2>/dev/null | awk 'NR==2 {
+  pct = ($3 + $4 > 0) ? int(($3 * 100) / ($3 + $4) + 0.5) : 0
+  printf "disk_pct=%d\ndisk_avail_kb=%s\ndisk_total_kb=%s\n", pct, $4, $2
+}' || true
+if [ -r /proc/meminfo ]; then
+  awk '
+    /^MemTotal:/     { t=$2 }
+    /^MemAvailable:/ { a=$2; has_a=1 }
+    /^MemFree:/      { f=$2 }
+    /^Buffers:/      { b=$2 }
+    /^Cached:/       { c=$2 }
+    END {
+      if (!has_a) a = f + b + c
+      if (t > 0) printf "mem_pct=%d\nmem_total_kb=%.0f\n", int(((t - a) * 100) / t + 0.5), t
+    }
+  ' /proc/meminfo || true
+fi

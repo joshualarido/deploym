@@ -23,6 +23,7 @@ const (
 	scrServers screen = iota
 	scrApps
 	scrHistory
+	scrStats
 )
 
 type Model struct {
@@ -38,6 +39,9 @@ type Model struct {
 
 	hist    *history
 	histSeq int
+
+	stats    *serverStats
+	statsSeq int
 
 	repo   string // repo of the cwd, used to jump straight to its app
 	routed bool
@@ -156,6 +160,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.behind[msg.key] = msg.n
 		return m, nil
 
+	case statsDataMsg:
+		if m.stats == nil || msg.id != m.stats.id {
+			return m, nil
+		}
+		m.stats.loading = false
+		m.stats.err = msg.err
+		if msg.ov != nil {
+			m.stats.ov = msg.ov
+			m.states[msg.srvIdx] = fleet.State{Server: m.servers[msg.srvIdx], Overview: msg.ov}
+			return m, m.fetchBehind(msg.ov)
+		}
+		return m, nil
+
 	case backMsg:
 		m.screen, m.hist = scrApps, nil
 		if msg.changed {
@@ -174,6 +191,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 			return m, m.hist.update(msg)
+		case scrStats:
+			return m.keyStats(msg)
 		case scrApps:
 			return m.keyApps(msg)
 		default:
@@ -218,6 +237,47 @@ func (m Model) currentApps() []*config.App {
 	return nil
 }
 
+func (m *Model) openStats(idx int, from screen) tea.Cmd {
+	m.statsSeq++
+	var ov *vps.Overview
+	if st, ok := m.states[idx]; ok && st.Err == nil {
+		ov = st.Overview
+	}
+	m.srv = idx
+	m.stats = newServerStats(m.statsSeq, idx, m.servers[idx], ov, from)
+	m.screen = scrStats
+	return m.stats.load()
+}
+
+func (m Model) keyStats(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
+	case "q":
+		return m, tea.Quit
+	case "esc", "backspace", "left", "h":
+		from := m.stats.from
+		m.stats = nil
+		m.screen = from
+		return m, nil
+	case "a", "enter":
+		if m.stats.from == scrServers {
+			m.stats = nil
+			m.appCur = 0
+			m.screen = scrApps
+			return m, nil
+		}
+	case "up", "k":
+		m.stats.offset = max(0, m.stats.offset-1)
+	case "down", "j":
+		m.stats.offset++
+	case "g", "home":
+		m.stats.offset = 0
+	case "r":
+		m.stats.loading = true
+		return m, m.stats.load()
+	}
+	return m, nil
+}
+
 func (m Model) keyServers(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "q", "esc":
@@ -229,6 +289,10 @@ func (m Model) keyServers(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter", "right", "l":
 		m.routed = true
 		m.srv, m.appCur, m.screen = m.srvCur, 0, scrApps
+	case "i":
+		m.routed = true
+		cmd := m.openStats(m.srvCur, scrServers)
+		return m, cmd
 	case "r":
 		var cmds []tea.Cmd
 		for i := range m.servers {
@@ -264,6 +328,10 @@ func (m Model) keyApps(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			cmd := m.openHistory(apps[m.appCur])
 			return m, cmd
 		}
+	case "i":
+		m.routed = true
+		cmd := m.openStats(m.srv, scrApps)
+		return m, cmd
 	case "o":
 		m.showOthers = !m.showOthers
 	case "r":
@@ -282,6 +350,8 @@ func (m Model) View() string {
 	switch m.screen {
 	case scrHistory:
 		return m.hist.view(m.spin.View())
+	case scrStats:
+		return m.stats.view(m.spin.View(), m.width, m.height)
 	case scrApps:
 		return m.viewApps()
 	}
@@ -321,10 +391,14 @@ func (m Model) viewServers() string {
 				}
 			}
 			info = plural(len(st.Overview.Apps), "app") + sDim.Render(" · ") + fmt.Sprintf("%d running", running)
+			if health := HostHealthCompact(st.Overview.Host); health != "" {
+				info += "   " + health
+			}
 		}
-		b.WriteString(cur + name + sDim.Render(pad(s.Server.String(), 26)) + info + "\n")
+		line := cur + name + sDim.Render(pad(s.Server.String(), 24)) + info
+		b.WriteString(truncateStyled(line, m.width) + "\n")
 	}
-	b.WriteString("\n" + sDim.Render(" enter open · r refresh · q quit"))
+	b.WriteString("\n" + sDim.Render(" enter open · i server stats · r refresh · q quit"))
 	return b.String()
 }
 
@@ -381,9 +455,14 @@ func (m Model) appsBody() string {
 	if m.loading[m.srv] {
 		b.WriteString("  " + m.spin.View())
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n")
 
 	st, ok := m.states[m.srv]
+	if ok && st.Err == nil && st.Overview != nil && st.Overview.Host.HasHost() {
+		b.WriteString(HostHealthBar(st.Overview.Host, m.width) + "\n")
+	}
+	b.WriteString("\n")
+
 	switch {
 	case !ok:
 		return b.String()
@@ -458,7 +537,7 @@ func (m Model) appsBody() string {
 	if len(m.servers) > 1 {
 		back = "esc servers"
 	}
-	b.WriteString("\n" + sDim.Render(" enter open · o other containers · r refresh · "+back+" · q quit"))
+	b.WriteString("\n" + sDim.Render(truncate(" enter open · i server stats · o other containers · r refresh · "+back+" · q quit", m.width)))
 	return b.String()
 }
 

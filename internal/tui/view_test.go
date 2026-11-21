@@ -28,12 +28,42 @@ func fixture() Model {
 	}
 	apps := []*config.App{mk("cliproxyapi", "acme/CliProxyAPI"), mk("blog", "acme/blog"), mk("api", "acme/api")}
 	ov := &vps.Overview{Apps: apps, Containers: []vps.Container{
-		{App: "cliproxyapi", Env: "staging", SHA: sha(1), State: "running", Message: "fix auth redirect loop on token refresh", DeployedBy: "calvin", DeployedAt: now.Add(-2 * time.Hour), Mem: "84MiB / 3.8GiB"},
-		{App: "cliproxyapi", Env: "production", SHA: sha(3), State: "running", Message: "bump deps", DeployedBy: "rina", DeployedAt: now.Add(-50 * time.Hour), Mem: "91MiB / 3.8GiB"},
-		{App: "blog", Env: "staging", SHA: sha(9), State: "running", Message: "new post layout", DeployedBy: "rina", DeployedAt: now.Add(-24 * time.Hour)},
-		{App: "blog", Env: "production", SHA: sha(9), State: "running", Message: "new post layout", DeployedBy: "rina", DeployedAt: now.Add(-20 * time.Hour)},
-		{App: "api", Env: "production", SHA: sha(7), State: "exited", Message: "add rate limits", DeployedBy: "calvin", DeployedAt: now.Add(-120 * time.Hour)},
-	}, Others: []vps.Other{{Name: "postgres", Image: "postgres:16", State: "running", Status: "Up 3 weeks"}}}
+		{App: "cliproxyapi", Env: "staging", SHA: sha(1), State: "running", Status: "Up 2 hours", Message: "fix auth redirect loop on token refresh", DeployedBy: "calvin", DeployedAt: now.Add(-2 * time.Hour), CPU: "1.2%", Mem: "84MiB / 3.8GiB"},
+		{App: "cliproxyapi", Env: "production", SHA: sha(3), State: "running", Status: "Up 2 days", Message: "bump deps", DeployedBy: "rina", DeployedAt: now.Add(-50 * time.Hour), CPU: "2.4%", Mem: "91MiB / 3.8GiB"},
+		{App: "blog", Env: "staging", SHA: sha(9), State: "running", Status: "Up 1 day", Message: "new post layout", DeployedBy: "rina", DeployedAt: now.Add(-24 * time.Hour), CPU: "0.1%", Mem: "24MiB / 3.8GiB"},
+		{App: "blog", Env: "production", SHA: sha(9), State: "running", Status: "Up 20 hours", Message: "new post layout", DeployedBy: "rina", DeployedAt: now.Add(-20 * time.Hour), CPU: "0.1%", Mem: "25MiB / 3.8GiB"},
+		{App: "api", Env: "production", SHA: sha(7), State: "exited", Status: "Exited (0) 5 days ago", Message: "add rate limits", DeployedBy: "calvin", DeployedAt: now.Add(-120 * time.Hour)},
+	}, Others: []vps.Other{{Name: "postgres", Image: "postgres:16", State: "running", Status: "Up 3 weeks", CPU: "0.8%", Mem: "112MiB / 3.8GiB"}},
+		Host: vps.HostStats{
+			CPUCores:  2,
+			CPUPct:    18.4,
+			HasCPUPct: true,
+			Load1:     0.34,
+			Load5:     0.29,
+			Load15:    0.22,
+			UptimeSec: 14*86400 + 6*3600,
+			Arch:      "x86_64",
+			Hostname:  "prod-1",
+			OS:        "Ubuntu 24.04.1 LTS",
+			Kernel:    "6.8.0",
+			MemUsed:   1700 * 1024 * 1024,
+			MemTotal:  4096 * 1024 * 1024,
+			SwapUsed:  128 * 1024 * 1024,
+			SwapTotal: 2048 * 1024 * 1024,
+			Disk: vps.DiskStats{
+				Mount: "/",
+				Used:  30 * 1024 * 1024 * 1024,
+				Total: 40 * 1024 * 1024 * 1024,
+				Avail: 9 * 1024 * 1024 * 1024,
+			},
+			DockerDisk: []vps.DockerDiskEntry{
+				{Type: "Images", TotalCount: "8", Active: "4", Size: "3.42GB", Reclaimable: "1.85GB (54%)"},
+				{Type: "Containers", TotalCount: "6", Active: "5", Size: "142MB", Reclaimable: "12MB (8%)"},
+				{Type: "Local Volumes", TotalCount: "4", Active: "4", Size: "618MB", Reclaimable: "0B (0%)"},
+				{Type: "Build Cache", TotalCount: "12", Active: "0", Size: "1.20GB", Reclaimable: "1.20GB (100%)"},
+			},
+		},
+	}
 
 	m := New([]fleet.Server{srvA, srvB}, "")
 	m.states[0] = fleet.State{Server: srvA, Overview: ov}
@@ -102,6 +132,42 @@ func TestScreens(t *testing.T) {
 	}
 	if m = press(m, "esc"); m.screen != scrServers {
 		t.Fatalf("esc on apps with 2 servers should go to servers")
+	}
+
+	// open individual server stats from servers screen
+	m = press(m, "i")
+	if m.screen != scrStats {
+		t.Fatalf("i on servers should open server stats, got %v", m.screen)
+	}
+	m.stats.loading = false
+	views["5-stats"] = m.View()
+	for _, want := range []string{"RESOURCES", "CPU", "RAM", "Disk /", "DOCKER STORAGE", "Images", "CONTAINERS", "postgres"} {
+		if !strings.Contains(views["5-stats"], want) {
+			t.Errorf("5-stats missing %q:\n%s", want, views["5-stats"])
+		}
+	}
+	// jumping from stats to apps and opening stats from apps
+	m = press(m, "a")
+	if m.screen != scrApps {
+		t.Fatalf("a on stats opened from servers should jump to apps, got %v", m.screen)
+	}
+	m = press(m, "i")
+	if m.screen != scrStats {
+		t.Fatalf("i on apps should open server stats, got %v", m.screen)
+	}
+	if m = press(m, "esc"); m.screen != scrApps {
+		t.Fatalf("esc on stats opened from apps should return to apps, got %v", m.screen)
+	}
+
+	// verify narrow terminal rendering doesn't overflow width
+	narrow, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	narrowM := narrow.(Model)
+	for _, view := range []string{narrowM.View(), press(narrowM, "i").View()} {
+		for i, line := range strings.Split(view, "\n") {
+			if w := lipgloss.Width(line); w > 80 {
+				t.Errorf("narrow line %d is %d wide: %q", i, w, line)
+			}
+		}
 	}
 
 	for name, v := range views {

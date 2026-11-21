@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/huh"
@@ -120,7 +121,13 @@ func appsCmd() *cobra.Command {
 				if i > 0 {
 					fmt.Println()
 				}
-				fmt.Println(sHead.Render(st.Name) + sDim.Render("  "+st.Server.Server.String()))
+				hdr := sHead.Render(st.Name) + sDim.Render("  "+st.Server.Server.String())
+				if st.Err == nil && st.Overview != nil {
+					if health := tui.HostHealthCompact(st.Overview.Host); health != "" {
+						hdr += "   " + health
+					}
+				}
+				fmt.Println(hdr)
 				switch {
 				case st.Err != nil:
 					fmt.Println(sErr.Render(" unreachable: " + st.Err.Error()))
@@ -689,7 +696,52 @@ func serverCmd() *cobra.Command {
 		},
 	}
 
-	c.AddCommand(add, list, rm, setup)
+	stats := &cobra.Command{
+		Use:   "stats [nickname|user@host]",
+		Short: "Show CPU, RAM, storage, Docker disk usage and per-container stats for a server",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			flag := serverFlag
+			if len(args) == 1 {
+				flag = args[0]
+			}
+			servers, err := fleet.Servers(flag)
+			if err != nil {
+				return err
+			}
+			type res struct {
+				ov  *vps.Overview
+				err error
+			}
+			out := make([]res, len(servers))
+			var wg sync.WaitGroup
+			for i, s := range servers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					ov, err := vps.LoadServerStats(c, s.Name, s.Server)
+					out[i] = res{ov, err}
+				}()
+			}
+			wg.Wait()
+			for i, s := range servers {
+				if i > 0 {
+					fmt.Println()
+				}
+				if out[i].err != nil {
+					fmt.Println(sHead.Render(s.Name) + sDim.Render("  "+s.Server.String()))
+					fmt.Println(sErr.Render(" unreachable: " + out[i].err.Error()))
+					continue
+				}
+				fmt.Print(tui.RenderServerStats(s.Name, s.Server, out[i].ov, 100))
+			}
+			return nil
+		},
+	}
+
+	c.AddCommand(add, list, rm, setup, stats)
 	return c
 }
 

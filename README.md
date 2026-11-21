@@ -119,7 +119,8 @@ scarlet
 
 The dashboard goes servers → apps → commit history. The server screen is skipped when you only have one. If you run it inside a set-up repo, it opens that app directly.
 
-- **Apps screen**: shows, for each app, what's on staging and production: the commit message, how long ago, how far behind main it is, who deployed it, and memory. `o` toggles containers scarlet doesn't manage.
+- **Servers screen**: shows each server's apps, running containers, and live CPU / RAM / disk health. Press `i` to inspect a server's full resource and Docker storage breakdown.
+- **Apps screen**: shows the server's CPU / RAM / disk bar and, for each app, what's on staging and production: the commit message, how long ago, how far behind main it is, who deployed it, and memory. `i` opens server stats · `o` toggles containers scarlet doesn't manage.
 - **History screen**: `s` deploy to staging · `p` deploy to production · `P` promote staging → production · `R` redeploy · `x` stop/start an environment · `e` edit an environment's env vars · `l` follow logs · `b` rebuild an expired commit · `o`/`O` open the commit/run · `esc` back
 
 ## Commands
@@ -139,7 +140,7 @@ Commands that act on an app take its name first. Inside a set-up repo you can le
 | `scarlet env push [app] <env> <file>` / `env pull` | Env vars, stored on the server and never in git |
 | `scarlet env edit [app] <env>` | Edit the server's env file in a built-in nano-style editor (`^S` save, `^X` exit, `^K`/`^U` cut/paste line), then offer to redeploy |
 | `scarlet remove <app>` | Delete an app from its server |
-| `scarlet server add/list/remove/setup` | Manage servers |
+| `scarlet server add/list/remove/setup/stats` | Manage servers and inspect CPU / RAM / storage stats |
 | `scarlet check` | Build and run the image like a deploy and report what would break (`--json` for agents) |
 | `scarlet skill install` | Install the agent skill that makes a repo deployable (`--project` for the repo) |
 | `scarlet doctor` | Check this machine and every server, with fixes |
