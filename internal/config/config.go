@@ -78,17 +78,48 @@ type Environment struct {
 	// Path, when set, routes only Domain/Path/* to this app (e.g. "/api"), so
 	// several apps can share one domain. Empty means the whole domain.
 	Path string `yaml:"path,omitempty"`
-	// StripPath removes Path before forwarding, so the app sees /users
-	// instead of /api/users.
+	// Paths, when set, routes multiple path prefixes on Domain to this app
+	// (e.g. ["/api", "/.well-known"]). Mutually exclusive with Path.
+	Paths []string `yaml:"paths,omitempty"`
+	// StripPath removes the matched path prefix before forwarding, so the app
+	// sees /users instead of /api/users.
 	StripPath bool `yaml:"strip_path,omitempty"`
 	// HostPort publishes the container directly on the VPS when no domain is set.
 	HostPort int `yaml:"host_port,omitempty"`
 }
 
+// RoutePaths returns the path prefixes routed to this environment on Domain
+// (e.g. ["/api", "/.well-known"], ["/api"], or ["/"] for the whole domain).
+// Returns nil when Domain is empty.
+func (e Environment) RoutePaths() []string {
+	if e.Domain == "" {
+		return nil
+	}
+	if len(e.Paths) > 0 {
+		out := make([]string, len(e.Paths))
+		copy(out, e.Paths)
+		return out
+	}
+	if e.Path != "" {
+		return []string{e.Path}
+	}
+	return []string{"/"}
+}
+
 // URL is where the environment is reachable.
 func (e Environment) URL(host string) string {
 	if e.Domain != "" {
-		return "https://" + e.Domain + e.Path
+		switch len(e.Paths) {
+		case 0:
+			return "https://" + e.Domain + e.Path
+		case 1:
+			if e.Paths[0] == "/" {
+				return "https://" + e.Domain
+			}
+			return "https://" + e.Domain + e.Paths[0]
+		default:
+			return "https://" + e.Domain + " (" + strings.Join(e.Paths, ", ") + ")"
+		}
 	}
 	return fmt.Sprintf("http://%s:%d", host, e.HostPort)
 }
@@ -210,11 +241,30 @@ func (a *App) Validate() error {
 		if e.Domain == "" && e.HostPort == 0 {
 			return fmt.Errorf("environment %q needs a domain or a host_port", n)
 		}
+		if e.Path != "" && len(e.Paths) > 0 {
+			return fmt.Errorf("environment %q: set either path or paths, not both", n)
+		}
 		if e.Path != "" && e.Domain == "" {
 			return fmt.Errorf("environment %q has a path but no domain", n)
 		}
+		if len(e.Paths) > 0 && e.Domain == "" {
+			return fmt.Errorf("environment %q has paths but no domain", n)
+		}
 		if e.Path != "" && !ValidPath(e.Path) {
 			return fmt.Errorf("environment %q: path %q must look like /api (no trailing slash)", n, e.Path)
+		}
+		seenPaths := map[string]bool{}
+		for _, p := range e.Paths {
+			if p != "/" && !ValidPath(p) {
+				return fmt.Errorf("environment %q: path %q must look like /api (no trailing slash)", n, p)
+			}
+			if seenPaths[p] {
+				return fmt.Errorf("environment %q: duplicate path %q", n, p)
+			}
+			seenPaths[p] = true
+			if p == "/" && e.StripPath {
+				return fmt.Errorf("environment %q: strip_path cannot be used with root path \"/\"", n)
+			}
 		}
 	}
 	return nil

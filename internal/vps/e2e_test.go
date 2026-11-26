@@ -280,7 +280,7 @@ func TestE2EDeploy(t *testing.T) {
 		t.Fatal("prod not serving after start")
 	}
 
-	// 9. a second app on the same domain under /api, with a volume and a
+	// 9. a second app on the same domain under /api and /.well-known, with a volume and a
 	// release command. The release runs before the container starts and its
 	// writes land in the volume, which survives the next deploy.
 	api := &config.App{
@@ -288,7 +288,7 @@ func TestE2EDeploy(t *testing.T) {
 		Volumes: []string{"data:/data"},
 		Release: "echo migrated >> /data/marker",
 		Environments: map[string]config.Environment{
-			config.Staging: {Domain: "staging.e2e.localhost", Path: "/api", StripPath: true},
+			config.Staging: {Domain: "staging.e2e.localhost", Paths: []string{"/api", "/.well-known"}, StripPath: true},
 		},
 	}
 	if err := SaveApp(ctx, api); err != nil {
@@ -305,6 +305,9 @@ func TestE2EDeploy(t *testing.T) {
 	if got := viaCaddyPath(t, "staging.e2e.localhost", "/api/marker"); got != "migrated\nmigrated" {
 		t.Fatalf("/api/marker = %q, want two release runs kept in the volume", got)
 	}
+	if got := viaCaddyPath(t, "staging.e2e.localhost", "/.well-known/marker"); got != "migrated\nmigrated" {
+		t.Fatalf("/.well-known/marker = %q, want two release runs kept in the volume", got)
+	}
 	if got := viaCaddy(t, "staging.e2e.localhost"); got != "v2" {
 		t.Fatalf("the web app should still own / on the shared domain, got %q", got)
 	}
@@ -318,9 +321,9 @@ func TestE2EDeploy(t *testing.T) {
 	if got := viaCaddyPath(t, "staging.e2e.localhost", "/api/marker"); got != "migrated\nmigrated" {
 		t.Fatalf("after failed release /api/marker = %q", got)
 	}
-	// two apps can't claim the same domain + path
+	// two apps can't claim the same domain + path (including secondary paths)
 	clash := &config.App{Name: "e2eclash", Repo: "acme/x", Image: reg, Port: 3000,
-		Environments: map[string]config.Environment{config.Staging: {Domain: "staging.e2e.localhost", Path: "/api"}}}
+		Environments: map[string]config.Environment{config.Staging: {Domain: "staging.e2e.localhost", Path: "/.well-known"}}}
 	var cb bytes.Buffer
 	if err := Deploy(ctx, clash, DeployRequest{Env: config.Staging, SHA: sha("v1"), Actor: "tester"}, &cb); err == nil ||
 		!strings.Contains(err.Error(), "already routed to e2eapi/staging") {

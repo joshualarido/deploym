@@ -61,12 +61,16 @@ func TestUncommitted(t *testing.T) {
 
 func TestRouteClash(t *testing.T) {
 	web := &config.App{Name: "web", Environments: map[string]config.Environment{config.Staging: {Domain: "s.x.com"}}}
-	api := &config.App{Name: "api", Environments: map[string]config.Environment{config.Staging: {Domain: "s.x.com", Path: "/api"}}}
+	api := &config.App{Name: "api", Environments: map[string]config.Environment{config.Staging: {Domain: "s.x.com", Paths: []string{"/api", "/.well-known"}}}}
 	if err := routeClash(api, []*config.App{web, api}); err != nil {
 		t.Errorf("different paths on one domain should be fine: %v", err)
 	}
 	dup := &config.App{Name: "web2", Environments: map[string]config.Environment{config.Production: {Domain: "s.x.com"}}}
 	if err := routeClash(dup, []*config.App{web, api}); err == nil || !strings.Contains(err.Error(), "web/staging") {
 		t.Errorf("want a clash with web/staging, got %v", err)
+	}
+	wk := &config.App{Name: "auth", Environments: map[string]config.Environment{config.Staging: {Domain: "s.x.com", Path: "/.well-known"}}}
+	if err := routeClash(wk, []*config.App{web, api}); err == nil || !strings.Contains(err.Error(), "api/staging") {
+		t.Errorf("want a clash with api/staging on /.well-known, got %v", err)
 	}
 }

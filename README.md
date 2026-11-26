@@ -99,11 +99,14 @@ environments:
     domain: staging.example.com
     path: /api                     # only staging.example.com/api/* goes to this app
     strip_path: true               # the app sees /users, not /api/users
+  production:
+    domain: example.com
+    paths: [/api, /.well-known]    # claim multiple path prefixes (e.g. API + OAuth/MCP discovery) while the frontend keeps /
 ```
 
 - **Volumes** are named Docker volumes, `scarlet-<app>-<env>-<name>`, so staging never touches production's data. `scarlet remove` keeps them and prints how to delete them.
 - **The release command** runs in a one-off container of the new image with the env file and volumes, through `/bin/sh -c`. If it fails, the deploy stops and the current version keeps serving. The old version still serves while it runs, so migrations must be backward compatible.
-- **Path routes** let a frontend and its API share one origin (no CORS, first-party cookies). Two apps can't claim the same domain and path.
+- **Path routes** let a frontend and its API share one origin (no CORS, first-party cookies). Use `path:` for a single prefix or `paths:` for multiple prefixes (mutually exclusive). Two apps can't claim the same domain and path.
 
 **A teammate joining** runs, once per server:
 
@@ -165,7 +168,7 @@ Caddy applies a new config all-or-nothing. If a route is ever rejected, the depl
 ```
 /opt/scarlet/
   proxy.conf                     which reverse proxy mode this server uses
-  caddy/routes/<app>.<env>.route one route per app/environment: domain, path, upstream
+  caddy/routes/<app>.<env>.route route lines for each app/environment: domain, path, strip, upstream
   caddy/sites/_<domain>.caddy    generated from the routes, one site per domain
   caddy/Caddyfile                only in scarlet-caddy mode
   apps/<app>/app.yaml            the app's config (written by `scarlet init`)

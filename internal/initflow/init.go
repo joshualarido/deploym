@@ -677,9 +677,19 @@ func routeClash(app *config.App, others []*config.App) error {
 		}
 		for oenv, oe := range o.Environments {
 			for env, e := range app.Environments {
-				if e.Domain != "" && e.Domain == oe.Domain && e.Path == oe.Path {
-					where := e.Domain + e.Path
-					return fmt.Errorf("%s (%s) is already served by %s/%s. Use a different domain, or a path like /api for one of them", where, env, o.Name, oenv)
+				if e.Domain == "" || e.Domain != oe.Domain {
+					continue
+				}
+				for _, p := range e.RoutePaths() {
+					for _, op := range oe.RoutePaths() {
+						if p == op {
+							where := e.Domain
+							if p != "/" {
+								where += p
+							}
+							return fmt.Errorf("%s (%s) is already served by %s/%s. Use a different domain, or a path like /api for one of them", where, env, o.Name, oenv)
+						}
+					}
 				}
 			}
 		}
@@ -687,33 +697,62 @@ func routeClash(app *config.App, others []*config.App) error {
 	return nil
 }
 
-// askPath asks whether the app gets the whole domain or one path on it.
+// askPath asks whether the app gets the whole domain or one or more paths on it.
 func askPath(domain string, prev config.Environment) (config.Environment, error) {
 	e := config.Environment{Domain: domain}
 	path := ""
 	if prev.Domain == domain {
-		path = prev.Path
+		if len(prev.Paths) > 0 {
+			path = strings.Join(prev.Paths, ", ")
+		} else {
+			path = prev.Path
+		}
 	}
-	if err := huh.NewInput().Title("Path on " + domain + " (optional)").
-		Description("Only send " + domain + "/<path>/* to this app, so it can share the domain with another app, e.g. /api next to " +
+	parsePaths := func(s string) ([]string, error) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, nil
+		}
+		var out []string
+		seen := map[string]bool{}
+		for _, part := range strings.Split(s, ",") {
+			p := strings.TrimSpace(part)
+			if !config.ValidPath(p) {
+				return nil, fmt.Errorf("%q must look like /api (no trailing slash)", p)
+			}
+			if seen[p] {
+				return nil, fmt.Errorf("duplicate path %q", p)
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+		return out, nil
+	}
+	if err := huh.NewInput().Title("Path(s) on " + domain + " (optional)").
+		Description("Only send " + domain + "/<path>/* to this app, so it can share the domain with another app, e.g. /api or /api, /.well-known next to " +
 			"the frontend (same origin: no CORS, cookies just work). Leave empty for the whole domain.").
 		Value(&path).Validate(func(s string) error {
-		if s = strings.TrimSpace(s); s != "" && !config.ValidPath(s) {
-			return errors.New("must look like /api (no trailing slash)")
-		}
-		return nil
+		_, err := parsePaths(s)
+		return err
 	}).Run(); err != nil {
 		return e, err
 	}
-	if e.Path = strings.TrimSpace(path); e.Path == "" {
-		return e, nil
+	ps, err := parsePaths(path)
+	if err != nil || len(ps) == 0 {
+		return e, err
+	}
+	if len(ps) == 1 {
+		e.Path = ps[0]
+	} else {
+		e.Paths = ps
 	}
 	e.StripPath = true
-	if prev.Path == e.Path {
+	if prev.Domain == domain && (prev.Path == e.Path && strings.Join(prev.Paths, ",") == strings.Join(e.Paths, ",")) {
 		e.StripPath = prev.StripPath
 	}
-	err := huh.NewConfirm().Title("Strip " + e.Path + " before forwarding?").
-		Description("Yes: a request for " + e.Path + "/users reaches the app as /users. No: it arrives as " + e.Path + "/users.").
+	label := strings.Join(ps, ", ")
+	err = huh.NewConfirm().Title("Strip " + label + " before forwarding?").
+		Description("Yes: a request for " + ps[0] + "/users reaches the app as /users. No: it arrives as " + ps[0] + "/users.").
 		Value(&e.StripPath).Run()
 	return e, err
 }

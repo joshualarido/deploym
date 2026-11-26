@@ -20,7 +20,8 @@ caddy_reload() {
 
 # ---- routes ----
 # Each app/environment with a domain has one route file,
-# $ROOT/caddy/routes/<app>.<env>.route, holding one tab-separated line:
+# $ROOT/caddy/routes/<app>.<env>.route, holding one or more tab-separated lines
+# (one per path prefix):
 #   domain  path  strip(0|1)  upstream
 # where path is "/" for the whole domain. routes_sync turns them into one
 # Caddy site per domain (sites/_<domain>.caddy), so several apps can share a
@@ -69,7 +70,7 @@ routes_sync() {
   [ -e "${files[0]}" ] || return 0
   # Longest path first; the whole-domain route ("/") goes last.
   awk -F'\t' 'NF >= 4 { n = ($2 == "/") ? 0 : length($2); print $1 "\t" n "\t" $2 "\t" $3 "\t" $4 }' "${files[@]}" \
-    | sort -t "$(printf '\t')" -k1,1 -k2,2nr \
+    | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2nr -k3,3 \
     | awk -F'\t' -v S="$SITES" '
       function finish() {
         if (cur == "") return
@@ -79,11 +80,13 @@ routes_sync() {
       }
       $1 != cur {
         finish()
-        cur = $1; root = 0; n = 0; file = S "/_" cur ".caddy"
+        cur = $1; root = 0; n = 0; split("", seen); file = S "/_" cur ".caddy"
         print "# Managed by scarlet: generated from caddy/routes, edits are overwritten." > file
         print cur " {" > file
       }
       {
+        if ($3 in seen) next
+        seen[$3] = 1
         if ($3 == "/") { root = 1; printf "\thandle {\n\t\treverse_proxy %s\n\t}\n", $5 > file; next }
         n++
         printf "\t@r%d path %s %s/*\n\thandle @r%d {\n", n, $3, $3, n > file

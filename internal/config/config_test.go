@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,36 @@ func TestValidateNewFields(t *testing.T) {
 		{"path without domain", func(a *App) { a.Environments[Staging] = Environment{HostPort: 8080, Path: "/api"} }, "no domain"},
 		{"trailing slash", func(a *App) { a.Environments[Staging] = Environment{Domain: "x.com", Path: "/api/"} }, "no trailing slash"},
 		{"root path", func(a *App) { a.Environments[Staging] = Environment{Domain: "x.com", Path: "/"} }, "no trailing slash"},
+		{"multi paths ok", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/api", "/.well-known"}}
+		}, ""},
+		{"multi paths with strip_path ok", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/api", "/.well-known"}, StripPath: true}
+		}, ""},
+		{"root in paths ok without strip_path", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/"}}
+		}, ""},
+		{"root in paths with strip_path", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/", "/api"}, StripPath: true}
+		}, "strip_path cannot be used with root path"},
+		{"both path and paths", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Path: "/api", Paths: []string{"/.well-known"}}
+		}, "not both"},
+		{"paths without domain", func(a *App) {
+			a.Environments[Staging] = Environment{HostPort: 8080, Paths: []string{"/api", "/.well-known"}}
+		}, "no domain"},
+		{"duplicate in paths", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/api", "/api"}}
+		}, "duplicate path"},
+		{"trailing slash in paths", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/api", "/.well-known/"}}
+		}, "no trailing slash"},
+		{"missing leading slash in paths", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"api"}}
+		}, "no trailing slash"},
+		{"empty entry in paths", func(a *App) {
+			a.Environments[Staging] = Environment{Domain: "x.com", Paths: []string{"/api", ""}}
+		}, "no trailing slash"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -73,10 +104,59 @@ func TestMarshalRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Release != a.Release || len(got.Volumes) != 1 || got.Environments[Staging] != a.Environments[Staging] {
+	if got.Release != a.Release || len(got.Volumes) != 1 || !reflect.DeepEqual(got.Environments[Staging], a.Environments[Staging]) {
 		t.Fatalf("round trip lost fields:\n%s", b)
 	}
 	if u := got.Environments[Staging].URL("1.2.3.4"); u != "https://x.com/api" {
 		t.Errorf("URL = %s", u)
+	}
+}
+
+func TestPathsYAMLAndHelpers(t *testing.T) {
+	raw := `
+app: api
+repo: acme/api
+image: ghcr.io/acme/api
+port: 3000
+environments:
+  staging:
+    domain: x.com
+    paths: [/api, /.well-known]
+  production:
+    domain: x.com
+    paths: [/api]
+`
+	a, err := ParseApp([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseApp failed: %v", err)
+	}
+	st := a.Environments[Staging]
+	wantPaths := []string{"/api", "/.well-known"}
+	if !reflect.DeepEqual(st.RoutePaths(), wantPaths) {
+		t.Errorf("RoutePaths = %v, want %v", st.RoutePaths(), wantPaths)
+	}
+	if u := st.URL("1.2.3.4"); u != "https://x.com (/api, /.well-known)" {
+		t.Errorf("multi-path URL = %q", u)
+	}
+	if u := a.Environments[Production].URL("1.2.3.4"); u != "https://x.com/api" {
+		t.Errorf("single-item paths URL = %q", u)
+	}
+	if got := (Environment{Domain: "x.com"}).RoutePaths(); !reflect.DeepEqual(got, []string{"/"}) {
+		t.Errorf("whole-domain RoutePaths = %v", got)
+	}
+	if got := (Environment{HostPort: 8080}).RoutePaths(); got != nil {
+		t.Errorf("host_port RoutePaths = %v, want nil", got)
+	}
+
+	b, err := a.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseApp(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Environments[Staging], st) {
+		t.Fatalf("round trip lost paths:\n%s", b)
 	}
 }

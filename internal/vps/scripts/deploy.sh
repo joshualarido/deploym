@@ -1,6 +1,6 @@
 # Deploys IMAGE:SHA as APP/ENV_NAME.
-# Vars: ROOT APP ENV_NAME IMAGE SHA PORT DOMAIN ROUTE_PATH STRIP_PATH HOST_PORT
-#       HEALTH ACTOR MESSAGE VOLUMES (newline-separated name:/path) RELEASE
+# Vars: ROOT APP ENV_NAME IMAGE SHA PORT DOMAIN ROUTE_PATHS (newline-separated)
+#       STRIP_PATH HOST_PORT HEALTH ACTOR MESSAGE VOLUMES (newline-separated name:/path) RELEASE
 # Exit codes: 0 ok, 1 failed (previous version kept), 3 image not found,
 #             4 another deploy of this app/env is in progress.
 step() { echo "==> $*"; }
@@ -30,12 +30,26 @@ fi
 
 ROUTE_KEY="$APP.$ENV_NAME"
 ROUTE_FILE="$ROUTES/$ROUTE_KEY.route"
+DEPLOY_PATHS=()
 if [ -n "$DOMAIN" ]; then
-  owner="$(route_owner "$DOMAIN" "${ROUTE_PATH:-/}" "$ROUTE_KEY")"
-  if [ -n "$owner" ]; then
-    echo "!! $DOMAIN${ROUTE_PATH} is already routed to ${owner%%.*}/${owner#*.}. Give one of them a different domain or path." >&2
-    exit 1
+  if [ -n "${ROUTE_PATHS:-}" ]; then
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      DEPLOY_PATHS+=("$p")
+    done <<< "$ROUTE_PATHS"
   fi
+  if [ "${#DEPLOY_PATHS[@]}" -eq 0 ]; then
+    DEPLOY_PATHS=("${ROUTE_PATH:-/}")
+  fi
+  for p in "${DEPLOY_PATHS[@]}"; do
+    owner="$(route_owner "$DOMAIN" "$p" "$ROUTE_KEY")"
+    if [ -n "$owner" ]; then
+      display_path="$p"
+      [ "$display_path" = "/" ] && display_path=""
+      echo "!! $DOMAIN${display_path} is already routed to ${owner%%.*}/${owner#*.}. Give one of them a different domain or path." >&2
+      exit 1
+    fi
+  done
 fi
 
 # Named volumes, one set per environment: scarlet-<app>-<env>-<name>.
@@ -156,8 +170,19 @@ if [ -z "$healthy" ]; then abort "Health check failed after 60s: GET $HEALTH on 
 if [ -n "$DOMAIN" ]; then
   mkdir -p "$ROUTES"
   if [ -f "$ROUTE_FILE" ]; then cp "$ROUTE_FILE" "$ROUTE_FILE.bak"; fi
-  printf '%s\t%s\t%s\t%s\n' "$DOMAIN" "${ROUTE_PATH:-/}" "${STRIP_PATH:-0}" "$UPSTREAM" > "$ROUTE_FILE"
-  step "Switching $DOMAIN${ROUTE_PATH} to new container"
+  : > "$ROUTE_FILE"
+  for p in "${DEPLOY_PATHS[@]}"; do
+    strip="${STRIP_PATH:-0}"
+    [ "$p" = "/" ] && strip="0"
+    printf '%s\t%s\t%s\t%s\n' "$DOMAIN" "$p" "$strip" "$UPSTREAM" >> "$ROUTE_FILE"
+  done
+  if [ "${#DEPLOY_PATHS[@]}" -eq 1 ]; then
+    display_path="${DEPLOY_PATHS[0]}"
+    [ "$display_path" = "/" ] && display_path=""
+    step "Switching $DOMAIN${display_path} to new container"
+  else
+    step "Switching $DOMAIN ($(IFS=,; echo "${DEPLOY_PATHS[*]}")) to new container"
+  fi
   if ! out="$(routes_apply)"; then
     if [ -f "$ROUTE_FILE.bak" ]; then mv "$ROUTE_FILE.bak" "$ROUTE_FILE"; else rm -f "$ROUTE_FILE"; fi
     routes_sync || true
